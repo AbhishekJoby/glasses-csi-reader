@@ -10,7 +10,7 @@ The intended data path is:
 Wi-Fi hardware capture -> CSI parser -> preprocessing/features -> fall-detection ML model
 ```
 
-`csiread` provides parsers for several CSI capture formats. This project uses those parsed CSI arrays as the hardware-facing translation layer, then prepares signal data for downstream analysis. The current runnable project pipeline is a median-filtering preview for HDF5 recordings; a fall-detection model, model training, and live hardware capture are not included yet.
+`csiread` provides parsers for several CSI capture formats. This project uses those parsed CSI arrays as the hardware-facing translation layer, then prepares signal data for downstream analysis. The runnable project pipeline includes a median-filtering preview for HDF5 recordings and ESP32-S3 CSI capture/recording; a fall-detection model and model training are not included.
 
 The preview expects an HDF5 file with a root-level `CSI_amps` dataset shaped `(channels, time)` or `(channels, time, antennas)`. It filters along time and plots one subcarrier before and after filtering. The `csiread` parser examples are separate: they read hardware-specific capture files into CSI arrays, and do not automatically convert those arrays into the preview pipeline's HDF5 format.
 
@@ -54,6 +54,31 @@ python main.py --file .\FallDetection_DATA\session01.h5 --output-image .\session
 
 The filter window must be a positive odd number. `--subcarrier` is zero-based. The input file must contain the `CSI_amps` dataset described above; the bundled `.mat` sample is not automatically converted to that format.
 
+## Record ESP32-S3 CSI
+
+The receiver should be running Espressif's `csi_recv` example and emitting `CSI_DATA` lines over serial. Record from a live serial port or replay a saved raw log:
+
+```powershell
+python -m esp32_stream.record --port COM5 --baud 921600 --seconds 30 --out .\capture.h5 --segment lltf --label "living room"
+python -m esp32_stream.record --replay .\samples\esp32s3_raw.log --out .\replay.h5 --segment lltf
+```
+
+`--seconds` is optional; omit it to record until Ctrl+C. `--segment` selects `lltf` or `htltf` and defaults to `lltf`. The output contains root-level `CSI_amps` shaped `(channels, time)`, plus `timestamps` (microseconds relative to the first recorded packet), `rssi`, `channel`, `sequence_id`, and `noise_floor` datasets. Recording preserves the original irregular timestamps and packet loss; it does not interpolate, resample, or fill missing packet IDs. Unsupported formats and packets without the selected segment are skipped and counted in the HDF5 attributes.
+
+Resampling is available only as an explicit preprocessing step. `preprocessing.resample.resample_csi_amplitudes` linearly interpolates amplitude arrays onto a uniform time grid (using the median interval by default); it does not alter the raw recording:
+
+```python
+import h5py
+from preprocessing import resample_csi_amplitudes
+
+with h5py.File("capture.h5", "r") as recording:
+    uniform_amps, uniform_timestamps = resample_csi_amplitudes(
+        recording["CSI_amps"][...],
+        recording["timestamps"][...],
+        sample_period_us=10_000,
+    )
+```
+
 ## Parse A Hardware Capture
 
 Run the bundled parser demo from the repository root to read the included Intel 5300, Atheros, Nexmon, ESP32, and PicoScenes sample captures:
@@ -91,7 +116,8 @@ The returned shape is packet/time by subcarrier by receive antenna by transmit a
 ## Main Files
 
 - `main.py`: HDF5 median-filter preview command-line entry point.
-- `preprocessing/`: HDF5 loading, median filtering, and amplitude transforms.
+- `esp32_stream/`: ESP32 serial/replay reading and HDF5 recording.
+- `preprocessing/`: HDF5 loading, median filtering, amplitude transforms, and opt-in resampling.
 - `readdemo.py`: example parsers for the bundled hardware capture formats.
 - `examples/`: CSI parsing and analysis examples, including locally modified code.
 - `material/`: sample captures and supporting materials; see its README for provenance.
