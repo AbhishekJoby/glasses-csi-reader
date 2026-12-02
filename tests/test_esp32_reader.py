@@ -16,23 +16,40 @@ SAMPLE_LOG = Path(__file__).resolve().parents[1] / "samples" / "esp32s3_raw.log"
 
 
 class FakeSerial:
+    """Mimics pyserial: each bytes event becomes available as one arrival, and
+    read(size) returns at most size bytes of it."""
+
     def __init__(self, events=()):
         self._events = deque(events)
+        self._buffer = b""
         self._lock = threading.Lock()
         self.closed = threading.Event()
+        self.read_sizes = []
+        self.buffer_size_requests = []
 
-    def readline(self):
+    @property
+    def in_waiting(self):
         with self._lock:
-            if self._events:
+            if not self._buffer and self._events and isinstance(self._events[0], bytes):
+                self._buffer = self._events.popleft()
+            return len(self._buffer)
+
+    def read(self, size=1):
+        with self._lock:
+            self.read_sizes.append(size)
+            if not self._buffer and self._events:
                 event = self._events.popleft()
-            else:
-                event = None
-        if isinstance(event, BaseException):
-            raise event
-        if event is not None:
-            return event
+                if isinstance(event, BaseException):
+                    raise event
+                self._buffer = event
+            chunk, self._buffer = self._buffer[:size], self._buffer[size:]
+        if chunk:
+            return chunk
         self.closed.wait(0.01)
         return b""
+
+    def set_buffer_size(self, rx_size=4096, tx_size=None):
+        self.buffer_size_requests.append(rx_size)
 
     def close(self):
         self.closed.set()
@@ -98,6 +115,51 @@ def test_reader_reassembles_partial_lines_and_logs_raw_data(tmp_path):
     assert reader.stats.malformed == 0
     assert raw_log.read_bytes() == encoded
     assert not reader.thread.is_alive()
+
+
+def test_reader_reads_buffered_bursts_in_bulk_not_per_byte():
+    line = _sample_csi_line()
+    burst = b"".join(
+        (_with_id(line, packet_id) + "\r\n").encode() for packet_id in range(1, 4)
+    )
+    fake = FakeSerial([burst])
+
+    with CSIReader("fake-port", serial_factory=_serial_factory_for(fake)) as reader:
+        ids = [reader.get(timeout=2)["id"] for _ in range(3)]
+        _wait_for(lambda: reader.stats.lines_read == 3)
+
+    assert ids == [1, 2, 3]
+    assert len(burst) in fake.read_sizes
+    assert fake.buffer_size_requests and fake.buffer_size_requests[0] > 4096
+    assert reader.stats.malformed == 0
+
+
+def test_reader_caps_single_read_size():
+    from esp32_stream.reader import _MAX_READ_BYTES
+
+    line = (_sample_csi_line() + "\n").encode()
+    burst = line * (_MAX_READ_BYTES // len(line) + 2)
+    fake = FakeSerial([burst])
+
+    with CSIReader(
+        "fake-port",
+        queue_size=4096,
+        serial_factory=_serial_factory_for(fake),
+    ) as reader:
+        _wait_for(lambda: reader.stats.lines_read == burst.count(b"\n"))
+
+    assert max(fake.read_sizes) == _MAX_READ_BYTES
+    assert reader.stats.malformed == 0
+
+
+def test_stats_report_rolling_byte_rate():
+    stats = ReaderStats(rate_window_seconds=2.0)
+    stats.record_bytes(500, received_at=10.0)
+    stats.record_bytes(1000, received_at=10.5)
+    stats.record_bytes(1000, received_at=11.0)
+
+    assert stats.snapshot(now=11.0).bytes_per_second == 2000.0
+    assert stats.snapshot(now=13.1).bytes_per_second == 0.0
 
 
 def test_reader_reconnects_after_midstream_disconnect():
