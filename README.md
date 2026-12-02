@@ -18,7 +18,7 @@ The preview expects an HDF5 file with a root-level `CSI_amps` dataset shaped `(c
 
 This repository contains code and examples based on [citysu/csiread](https://github.com/citysu/csiread). Some parser functions and examples have been modified locally for this project's needs; those changes are not changes to the upstream `csiread` package. The upstream project is MIT-licensed; see its [license](https://github.com/citysu/csiread/blob/master/LICENSE.md). The origins of other bundled material are recorded in [material/README.md](material/README.md).
 
-You do not need to fork `csiread` to use this project. Install it as a dependency for the parser examples. If you redistribute copied or modified upstream source, preserve the applicable upstream copyright and license notices. This README documents upstream attribution; it does not declare a license for this repository.
+You do not need to fork `csiread` to use this project.
 
 ## Setup
 
