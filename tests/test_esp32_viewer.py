@@ -214,4 +214,3 @@ def test_fixed_time_bins_leave_missing_bins_empty():
     assert np.isnan(binned[0, 1])
     assert binned[0, 2] == 3
     assert binned[0, 3] == 5
-
