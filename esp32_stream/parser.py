@@ -5,6 +5,7 @@ import json
 import numpy as np
 
 IMAG_FIRST = True
+PARSER_VERSION = "1.0.0"
 # Espressif stores imaginary before real; swapping them changes phase, not amplitude.
 
 _FIELD_NAMES = (

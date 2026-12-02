@@ -2,6 +2,7 @@
 
 from esp32_stream.parser import (
     IMAG_FIRST,
+    PARSER_VERSION,
     is_supported_format,
     parse_csi_line,
     subcarrier_mask,
@@ -9,6 +10,7 @@ from esp32_stream.parser import (
 
 __all__ = [
     "IMAG_FIRST",
+    "PARSER_VERSION",
     "is_supported_format",
     "parse_csi_line",
     "subcarrier_mask",
