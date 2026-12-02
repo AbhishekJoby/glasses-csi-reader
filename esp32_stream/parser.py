@@ -36,10 +36,10 @@ _FIELD_NAMES = (
 _INTEGER_FIELD_INDICES = tuple(index for index in range(1, 24) if index != 2)
 
 # CSI_DATA.len is the number of scalar I/Q values, not the number of complex tones.
-_SEGMENT_LENGTHS = {
-    128: (64, 0),
-    256: (64, 64),
-    384: (64, 128),
+_SUPPORTED_FORMATS = {
+    (0, 0, 128): {"lltf": 64},
+    (1, 0, 256): {"lltf": 64, "htltf": 64},
+    (1, 1, 384): {"lltf": 64, "htltf": 128},
 }
 
 _NULL_SUBCARRIER_INDICES = {
@@ -95,12 +95,18 @@ def parse_csi_line(line: str) -> dict | None:
     else:
         csi = pairs[:, 0].astype(np.float64) + 1j * pairs[:, 1]
 
+    format_key = (
+        int(metadata["sig_mode"]),
+        int(metadata["bandwidth"]),
+        declared_length,
+    )
+    segment_lengths = _SUPPORTED_FORMATS.get(format_key)
     lltf = None
     htltf = None
-    segment_lengths = _SEGMENT_LENGTHS.get(declared_length)
     if segment_lengths is not None:
-        lltf_length, htltf_length = segment_lengths
+        lltf_length = segment_lengths["lltf"]
         lltf = csi[:lltf_length]
+        htltf_length = segment_lengths.get("htltf", 0)
         if htltf_length:
             htltf = csi[lltf_length : lltf_length + htltf_length]
 
@@ -113,14 +119,37 @@ def parse_csi_line(line: str) -> dict | None:
     }
 
 
-def subcarrier_mask(segment: str, subcarrier_count: int) -> np.ndarray:
-    """Return a fixed boolean mask that is true for non-null subcarriers."""
+def is_supported_format(packet: dict) -> bool:
+    """Return whether a packet's metadata tuple has a known CSI segment layout."""
     try:
-        null_indices = _NULL_SUBCARRIER_INDICES[(segment, subcarrier_count)]
-    except KeyError as error:
-        raise ValueError(
-            f"Unsupported {segment!r} segment width: {subcarrier_count}"
-        ) from error
+        format_key = (
+            packet["sig_mode"],
+            packet["bandwidth"],
+            packet["len"],
+        )
+    except KeyError:
+        return False
+    return format_key in _SUPPORTED_FORMATS
+
+
+def subcarrier_mask(packet: dict, segment: str) -> np.ndarray | None:
+    """Return the fixed non-null mask for a known format and segment."""
+    if segment not in {"lltf", "htltf"}:
+        raise ValueError(f"Unsupported CSI segment: {segment!r}")
+
+    try:
+        format_key = (
+            packet["sig_mode"],
+            packet["bandwidth"],
+            packet["len"],
+        )
+        subcarrier_count = _SUPPORTED_FORMATS[format_key].get(segment)
+    except KeyError:
+        return None
+    if subcarrier_count is None:
+        return None
+
+    null_indices = _NULL_SUBCARRIER_INDICES[(segment, subcarrier_count)]
 
     mask = np.ones(subcarrier_count, dtype=bool)
     mask[list(null_indices)] = False

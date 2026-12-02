@@ -6,7 +6,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from esp32_stream.parser import IMAG_FIRST, parse_csi_line, subcarrier_mask
+from esp32_stream.parser import (
+    IMAG_FIRST,
+    is_supported_format,
+    parse_csi_line,
+    subcarrier_mask,
+)
 
 SAMPLE_LOG = Path(__file__).resolve().parents[1] / "samples" / "esp32s3_raw.log"
 
@@ -87,12 +92,22 @@ def test_preserve_gain_scaled_values_outside_int8(sample_lines):
 
 
 def test_parse_variable_csi_lengths():
-    for data_length, expected_htltf in ((128, 0), (256, 64), (384, 128)):
-        line = _make_line(list(range(data_length)))
+    formats = (
+        (128, 0, 0, 0),
+        (256, 64, 1, 0),
+        (384, 128, 1, 1),
+    )
+    for data_length, expected_htltf, sig_mode, bandwidth in formats:
+        line = _make_line(
+            list(range(data_length)),
+            sig_mode=sig_mode,
+            bandwidth=bandwidth,
+        )
 
         parsed = parse_csi_line(line)
 
         assert parsed is not None
+        assert is_supported_format(parsed)
         assert parsed["raw_values"].shape == (data_length,)
         assert parsed["csi"].shape == (data_length // 2,)
         assert parsed["lltf"].shape == (64,)
@@ -115,18 +130,42 @@ def test_reject_declared_length_mismatch():
     assert parse_csi_line(line) is None
 
 
-def test_fixed_masks_remove_null_subcarriers():
-    lltf_mask = subcarrier_mask("lltf", 64)
-    htltf20_mask = subcarrier_mask("htltf", 64)
-    htltf40_mask = subcarrier_mask("htltf", 128)
+def test_fixed_masks_remove_null_subcarriers(sample_lines):
+    line, _, _ = sample_lines
+    ht40_packet = parse_csi_line(line)
+    ht20_packet = parse_csi_line(_make_line([1] * 256, sig_mode=1, bandwidth=0))
+    non_ht_packet = parse_csi_line(_make_line([1] * 128, sig_mode=0, bandwidth=0))
+    assert ht40_packet is not None
+    assert ht20_packet is not None
+    assert non_ht_packet is not None
+    lltf_mask = subcarrier_mask(ht40_packet, "lltf")
+    htltf20_mask = subcarrier_mask(ht20_packet, "htltf")
+    htltf40_mask = subcarrier_mask(ht40_packet, "htltf")
 
+    assert lltf_mask is not None
+    assert htltf20_mask is not None
+    assert htltf40_mask is not None
     assert lltf_mask.dtype == np.bool_
     assert np.count_nonzero(lltf_mask) == 52
     assert np.count_nonzero(htltf20_mask) == 56
     assert np.count_nonzero(htltf40_mask) == 114
+    assert subcarrier_mask(non_ht_packet, "htltf") is None
     assert IMAG_FIRST is True
 
 
-def test_mask_rejects_unknown_segment_width():
-    with pytest.raises(ValueError, match="Unsupported"):
-        subcarrier_mask("htltf", 192)
+def test_unknown_format_is_not_assigned_a_segment_or_mask():
+    packet = parse_csi_line(_make_line([1] * 128, sig_mode=1, bandwidth=1))
+
+    assert packet is not None
+    assert not is_supported_format(packet)
+    assert packet["lltf"] is None
+    assert packet["htltf"] is None
+    assert subcarrier_mask(packet, "lltf") is None
+
+
+def test_mask_rejects_unknown_segment():
+    packet = parse_csi_line(_make_line([1] * 128, sig_mode=0, bandwidth=0))
+    assert packet is not None
+
+    with pytest.raises(ValueError, match="Unsupported CSI segment"):
+        subcarrier_mask(packet, "stbc")
