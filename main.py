@@ -10,7 +10,7 @@ from preprocessing import (
     load_csi_amplitudes,
     select_subcarrier_trace,
 )
-from visualization import plot_filter_comparison
+from preprocessing.plotting import plot_filter_comparison
 
 
 def parse_args() -> argparse.Namespace:
