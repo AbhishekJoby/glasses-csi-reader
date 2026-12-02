@@ -1,0 +1,52 @@
+import numpy as np 
+import pywt 
+from scipy.signal import medfilt, savgol_filter
+from sklearn.decomposition import FastICA  
+
+class CSIPreprocessor:     
+    def __init__(self, n_components=2):         
+        self.ica = FastICA(n_components=n_components, random_state=42)      
+
+    def sanitize_phase_lrt(self, phase_matrix):         
+        """         
+        Phase Unwrapping + Linear Regression Transformation (LRT)         
+        phase_matrix: shape (packets, subcarriers)         
+        """         
+        # 1. Phase unwrapping across subcarrier dimension         
+        unwrapped = np.unwrap(phase_matrix, axis=1)         
+        subcarriers = np.arange(unwrapped.shape[1])                  
+        
+        # 2. Vectorized linear fitting across subcarriers (replaces the loop)
+        # Fits a line: y = mx + c for each packet row
+        slope, intercept = np.polyfit(subcarriers, unwrapped.T, deg=1)
+        
+        # Calculate the linear trend for each packet
+        # slope and intercept have shape (packets,)
+        trend = np.outer(slope, subcarriers) + intercept[:, np.newaxis]
+        
+        # Remove the trend from the unwrapped phase
+        sanitized_phase = unwrapped - trend
+        return sanitized_phase      
+
+    def preprocess_amplitude(self, amp_matrix, med_kernel=5, sg_window=11, sg_order=2):         
+        """         
+        Median Filter + Savitzky-Golay Smoothing         
+        amp_matrix: shape (packets, subcarriers)         
+        """         
+        # Temporal smoothing along packets (axis=0)         
+        filtered = medfilt(amp_matrix, kernel_size=(med_kernel, 1))         
+        smoothed = savgol_filter(filtered, window_length=sg_window, polyorder=sg_order, axis=0)         
+        return smoothed      
+
+    def separate_sources(self, signal_mixture):         
+        """         
+        Applies FastICA for blind source separation         
+        """         
+        return self.ica.fit_transform(signal_mixture)      
+
+    def compute_cwt(self, signal_1d, scales=np.arange(1, 64), wavelet='morl'):         
+        """         
+        Transforms 1D unmixed signal into 2D time-frequency scalogram         
+        """         
+        coefficients, frequencies = pywt.cwt(signal_1d, scales, wavelet)         
+        return np.abs(coefficients)
