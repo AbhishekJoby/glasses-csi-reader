@@ -79,6 +79,27 @@ with h5py.File("capture.h5", "r") as recording:
     )
 ```
 
+## View Live Or Replayed CSI
+
+Open the live viewer from a serial port or replay a saved receiver log:
+
+```powershell
+python -m esp32_stream.viewer --port COM5 --baud 921600 --segment lltf --window 10
+python -m esp32_stream.viewer --replay .\samples\esp32s3_raw.log --speed 5 --segment lltf
+```
+
+Replay uses `local_timestamp` pacing by default; `--speed` multiplies the recorded rate. Use `--segment lltf|htltf`, `--window` seconds, and `--subcarrier` to select the displayed data. The amplitude trace defaults to the middle subcarrier. `--vmin` and `--vmax` together fix the heatmap color limits; otherwise its recent 5th/95th percentiles are smoothed over time.
+
+The single window shows the selected segment's amplitude heatmap, one-subcarrier amplitude, RSSI, and a motion-energy trace. Motion energy is the mean across subcarriers of their amplitude standard deviation in 0.5-second windows; it is only a rough activity indicator, not a fall detector. Traces use packet timestamps. The heatmap bins packets into fixed 20 ms time columns using their real timestamps, averages packets sharing a bin, and leaves empty bins blank; it does not interpolate between packets. A visible warning appears when the chosen segment is absent. Press Space to pause/resume the display while acquisition continues, `s` to save a PNG, or `q` to quit. The status line reports rolling packet rate, estimated missing-ID percentage, queue drops, malformed/unsupported counts, and source.
+
+For unattended replay and a headless snapshot:
+
+```powershell
+python -m esp32_stream.viewer --replay .\samples\esp32s3_raw.log --speed 100 --snapshot .\docs\esp32-csi-replay.png
+```
+
+The viewer does not currently offer `--record`: the reader queue is single-consumer, so simultaneous viewing and recording would need a separate fan-out rather than competing consumers.
+
 ## Parse A Hardware Capture
 
 Run the bundled parser demo from the repository root to read the included Intel 5300, Atheros, Nexmon, ESP32, and PicoScenes sample captures:
@@ -116,7 +137,7 @@ The returned shape is packet/time by subcarrier by receive antenna by transmit a
 ## Main Files
 
 - `main.py`: HDF5 median-filter preview command-line entry point.
-- `esp32_stream/`: ESP32 serial/replay reading and HDF5 recording.
+- `esp32_stream/`: ESP32 serial/replay reading, HDF5 recording, and live/replay visualization.
 - `preprocessing/`: HDF5 loading, median filtering, amplitude transforms, and opt-in resampling.
 - `readdemo.py`: example parsers for the bundled hardware capture formats.
 - `examples/`: CSI parsing and analysis examples, including locally modified code.
