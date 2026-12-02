@@ -199,6 +199,37 @@ def test_warning_is_visible_when_packets_lack_selected_segment():
     viewer.close()
 
 
+def _stream_with_link(bytes_per_second, baud):
+    from dataclasses import replace
+
+    stream = _QueuedStream([_lltf_packet(1, 1_000_000, 3)])
+    stream._stats = replace(stream._stats, bytes_per_second=bytes_per_second)
+    stream.baud = baud
+    return stream
+
+
+def test_status_shows_serial_throughput_and_saturation_warning():
+    # The sample log carried 92.3 kB/s on a 921600-baud (92.16 kB/s) link.
+    viewer = CSILiveViewer(_stream_with_link(92_300, 921_600))
+    viewer.start()
+    viewer.update(0)
+
+    assert "92.3 kB/s (100% of link)" in viewer.status_artist.get_text()
+    assert viewer.warning_artist.get_text().startswith("Serial link at 100%")
+    viewer.close()
+
+
+def test_no_saturation_warning_with_lltf_only_throughput():
+    # About 400 B per LLTF-only line at 100 packets/s.
+    viewer = CSILiveViewer(_stream_with_link(40_000, 921_600))
+    viewer.start()
+    viewer.update(0)
+
+    assert "40.0 kB/s (43% of link)" in viewer.status_artist.get_text()
+    assert viewer.warning_artist.get_text() == ""
+    viewer.close()
+
+
 def test_fixed_time_bins_leave_missing_bins_empty():
     from esp32_stream.viewer import bin_amplitudes_by_time
 

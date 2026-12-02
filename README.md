@@ -56,7 +56,7 @@ The filter window must be a positive odd number. `--subcarrier` is zero-based. T
 
 ## Record ESP32-S3 CSI
 
-The receiver should be running Espressif's `csi_recv` example and emitting `CSI_DATA` lines over serial. Record from a live serial port or replay a saved raw log:
+The receiver should be running Espressif's `csi_recv` example and emitting `CSI_DATA` lines over serial. With the stock example at 921600 baud, the serial link is saturated: about 18% of packets are lost, and output lags by a couple of seconds. Apply the LLTF-only receiver change in [docs/esp32-firmware.md](docs/esp32-firmware.md) before collecting data. Record from a live serial port or replay a saved raw log:
 
 ```powershell
 python -m esp32_stream.record --port COM5 --baud 921600 --seconds 30 --out .\capture.h5 --segment lltf --label "living room"
@@ -90,7 +90,7 @@ python -m esp32_stream.viewer --replay .\samples\esp32s3_raw.log --speed 5 --seg
 
 Replay uses `local_timestamp` pacing by default; `--speed` multiplies the recorded rate. Use `--segment lltf|htltf`, `--window` seconds, and `--subcarrier` to select the displayed data. The amplitude trace defaults to the middle subcarrier. `--vmin` and `--vmax` together fix the heatmap color limits; otherwise its recent 5th/95th percentiles are smoothed over time.
 
-The single window shows the selected segment's amplitude heatmap, one-subcarrier amplitude, RSSI, and a motion-energy trace. Motion energy is the mean across subcarriers of their amplitude standard deviation in 0.5-second windows; it is only a rough activity indicator, not a fall detector. Traces use packet timestamps. The heatmap bins packets into fixed 20 ms time columns using their real timestamps, averages packets sharing a bin, and leaves empty bins blank; it does not interpolate between packets. A visible warning appears when the chosen segment is absent. Press Space to pause/resume the display while acquisition continues, `s` to save a PNG, or `q` to quit. The status line reports rolling packet rate, estimated missing-ID percentage, queue drops, malformed/unsupported counts, and source.
+The single window shows the selected segment's amplitude heatmap, one-subcarrier amplitude, RSSI, and a motion-energy trace. Motion energy is the mean across subcarriers of their amplitude standard deviation in 0.5-second windows; it is only a rough activity indicator, not a fall detector. Traces use packet timestamps. The heatmap bins packets into fixed 20 ms time columns using their real timestamps, averages packets sharing a bin, and leaves empty bins blank; it does not interpolate between packets. A visible warning appears when the chosen segment is absent. Press Space to pause/resume the display while acquisition continues, `s` to save a PNG, or `q` to quit. The status line reports rolling packet rate, serial throughput (and, for a live port, its share of the baud rate's capacity), estimated missing-ID percentage, queue drops, malformed/unsupported counts, and source. A warning appears when a live link is above 90% of capacity, because the receiver then drops and delays packets.
 
 For unattended replay and a headless snapshot:
 
