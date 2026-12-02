@@ -28,7 +28,7 @@ Python 3.10 or newer is required by the current project code. From the repositor
 py -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
-python -m pip install numpy scipy matplotlib h5py csiread
+python -m pip install numpy scipy matplotlib h5py csiread pyserial
 ```
 
 If PowerShell blocks activation, allow scripts for this terminal session and activate again:
