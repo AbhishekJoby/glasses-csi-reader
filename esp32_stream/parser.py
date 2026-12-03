@@ -5,7 +5,7 @@ import json
 import numpy as np
 
 IMAG_FIRST = True
-PARSER_VERSION = "1.0.0"
+PARSER_VERSION = "1.1.0"
 # Espressif stores imaginary before real; swapping them changes phase, not amplitude.
 
 _FIELD_NAMES = (
@@ -37,8 +37,13 @@ _FIELD_NAMES = (
 _INTEGER_FIELD_INDICES = tuple(index for index in range(1, 24) if index != 2)
 
 # CSI_DATA.len is the number of scalar I/Q values, not the number of complex tones.
+# The (1, x, 128) entries are HT packets from firmware with htltf_en = false (see
+# docs/esp32-firmware.md): the buffer then holds only the LLTF block, whose layout
+# matches the first 128 values of the full HT20/HT40 formats.
 _SUPPORTED_FORMATS = {
     (0, 0, 128): {"lltf": 64},
+    (1, 0, 128): {"lltf": 64},
+    (1, 1, 128): {"lltf": 64},
     (1, 0, 256): {"lltf": 64, "htltf": 64},
     (1, 1, 384): {"lltf": 64, "htltf": 128},
 }

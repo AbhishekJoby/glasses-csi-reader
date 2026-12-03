@@ -20,12 +20,20 @@ from esp32_stream.parser import is_supported_format, parse_csi_line
 logger = logging.getLogger(__name__)
 _ID_MODULUS = 1 << 32
 _ID_HALF_RANGE = 1 << 31
+# Largest single serial read; at 921600 baud this is about 0.7 s of data.
+_MAX_READ_BYTES = 1 << 16
+# Requested OS receive buffer (honoured on Windows only): ~2.8 s at 921600 baud,
+# so a brief stall of the reader thread does not overflow the driver.
+_DRIVER_RX_BUFFER_BYTES = 1 << 18
 
 
 class SerialConnection(Protocol):
     """The subset of pyserial's API used by CSIReader."""
 
-    def readline(self) -> bytes: ...
+    @property
+    def in_waiting(self) -> int: ...
+
+    def read(self, size: int = 1) -> bytes: ...
 
     def close(self) -> None: ...
 
@@ -46,6 +54,7 @@ class ReaderStatsSnapshot:
     queue_drops: int
     unsupported_formats: int
     packets_per_second: float
+    bytes_per_second: float = 0.0
 
 
 class ReaderStats:
@@ -68,6 +77,13 @@ class ReaderStats:
         self._unsupported_formats = 0
         self._last_packet_id: int | None = None
         self._packet_times: deque[float] = deque()
+        self._byte_chunks: deque[tuple[float, int]] = deque()
+
+    def record_bytes(self, count: int, received_at: float | None = None) -> None:
+        received_at = time.monotonic() if received_at is None else received_at
+        with self._lock:
+            self._byte_chunks.append((received_at, count))
+            self._prune_packet_times(received_at)
 
     def record_line(self) -> None:
         with self._lock:
@@ -121,6 +137,13 @@ class ReaderStats:
                 elapsed = self._packet_times[-1] - self._packet_times[0]
                 if elapsed > 0:
                     rate = (len(self._packet_times) - 1) / elapsed
+            byte_rate = 0.0
+            if len(self._byte_chunks) > 1:
+                elapsed = self._byte_chunks[-1][0] - self._byte_chunks[0][0]
+                if elapsed > 0:
+                    # The first chunk arrived at the window start, so it is excluded.
+                    total = sum(count for _, count in self._byte_chunks)
+                    byte_rate = (total - self._byte_chunks[0][1]) / elapsed
             return ReaderStatsSnapshot(
                 lines_read=self._lines_read,
                 valid_csi=self._valid_csi,
@@ -133,12 +156,15 @@ class ReaderStats:
                 queue_drops=self._queue_drops,
                 unsupported_formats=self._unsupported_formats,
                 packets_per_second=rate,
+                bytes_per_second=byte_rate,
             )
 
     def _prune_packet_times(self, now: float) -> None:
         cutoff = now - self._rate_window_seconds
         while self._packet_times and self._packet_times[0] < cutoff:
             self._packet_times.popleft()
+        while self._byte_chunks and self._byte_chunks[0][0] < cutoff:
+            self._byte_chunks.popleft()
 
 
 class _QueuedCSIStream(Iterator[dict]):
@@ -367,13 +393,20 @@ class CSIReader(_QueuedCSIStream):
                 self._connection = connection
             self._set_status("connected")
             logger.info("Connected to CSI serial port %s at %d baud", self.port, self.baud)
+            self._enlarge_driver_buffer(connection)
             connected_at = time.monotonic()
             pending = bytearray()
             try:
                 while not self._stop_event.is_set():
-                    chunk = connection.readline()
+                    # Take everything already buffered in one call. pyserial's
+                    # readline() reads one byte per call; with the GUI thread holding
+                    # the GIL, that falls seconds behind and backs up the port.
+                    # read(1) blocks for up to read_timeout when nothing is waiting.
+                    waiting = connection.in_waiting
+                    chunk = connection.read(min(max(waiting, 1), _MAX_READ_BYTES))
                     if not chunk:
                         continue
+                    self._stats.record_bytes(len(chunk))
                     self._write_raw_chunk(chunk)
                     pending.extend(chunk)
                     self._process_complete_lines(pending)
@@ -416,6 +449,15 @@ class CSIReader(_QueuedCSIStream):
             pending.clear()
             self._record_line(decoded, parse_csi_line(decoded))
 
+    def _enlarge_driver_buffer(self, connection: SerialConnection) -> None:
+        set_buffer_size = getattr(connection, "set_buffer_size", None)
+        if set_buffer_size is None:
+            return
+        try:
+            set_buffer_size(rx_size=_DRIVER_RX_BUFFER_BYTES)
+        except (serial.SerialException, OSError, ValueError):
+            logger.debug("Could not enlarge the serial receive buffer", exc_info=True)
+
     def _close_connection(self, connection: SerialConnection) -> None:
         try:
             connection.close()
@@ -457,6 +499,7 @@ class CSIReplay(_QueuedCSIStream):
             for line in log_file:
                 if self._stop_event.is_set():
                     break
+                self._stats.record_bytes(len(line.encode("utf-8", errors="replace")))
                 packet = parse_csi_line(line)
                 if packet is not None and self.realtime:
                     timestamp = int(packet["local_timestamp"])

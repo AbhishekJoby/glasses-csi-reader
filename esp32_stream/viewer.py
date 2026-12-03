@@ -23,6 +23,9 @@ _TIMESTAMP_MODULUS = 1 << 32
 _REFRESH_INTERVAL_MS = 60
 _HEATMAP_BINS_PER_SECOND = 50
 _MAX_DRAIN_PER_FRAME = 2048
+# Above this share of UART capacity the ESP32's blocking print backs up its Wi-Fi
+# receive buffers, so packets are dropped and arrive late.
+_SATURATED_LINK_USAGE = 0.9
 
 
 class CSIStream(Protocol):
@@ -506,6 +509,15 @@ class CSILiveViewer:
         )
 
     def _warning(self) -> str:
+        usage = serial_link_usage(
+            self.stream.stats.bytes_per_second,
+            getattr(self.stream, "baud", None),
+        )
+        if usage is not None and usage >= _SATURATED_LINK_USAGE:
+            return (
+                f"Serial link at {100 * usage:.0f}% of capacity: the ESP32 is dropping "
+                "and delaying packets. See docs/esp32-firmware.md"
+            )
         if self._missing_segment_packets:
             return (
                 f"{self._missing_segment_packets} packet(s) lacked the selected "
@@ -538,8 +550,16 @@ class CSILiveViewer:
         reader_status = getattr(self.stream, "status", "")
         suffix = f" | {reader_status}" if reader_status else ""
         pause = " | PAUSED" if self._paused else ""
+        link = f"{stats.bytes_per_second / 1000:.1f} kB/s"
+        usage = serial_link_usage(
+            stats.bytes_per_second,
+            getattr(self.stream, "baud", None),
+        )
+        if usage is not None:
+            link += f" ({100 * usage:.0f}% of link)"
         self.status_artist.set_text(
             f"{stats.packets_per_second:.1f} pkt/s | "
+            f"{link} | "
             f"missing IDs {missing_percent:.1f}% | "
             f"queue drops {stats.queue_drops} | "
             f"malformed {stats.malformed} | "
@@ -678,6 +698,14 @@ class CSILiveViewer:
 
 def _layout_changes_text(count: int) -> str:
     return f"{count} time" + ("" if count == 1 else "s")
+
+
+def serial_link_usage(bytes_per_second: float, baud: int | None) -> float | None:
+    """Return the fraction of an 8N1 UART's capacity in use, or None if unknown."""
+    if not baud or baud <= 0:
+        return None
+    # 8N1 framing sends 10 bits per byte.
+    return bytes_per_second * 10 / baud
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

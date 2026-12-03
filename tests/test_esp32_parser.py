@@ -94,6 +94,8 @@ def test_preserve_gain_scaled_values_outside_int8(sample_lines):
 def test_parse_variable_csi_lengths():
     formats = (
         (128, 0, 0, 0),
+        (128, 0, 1, 0),
+        (128, 0, 1, 1),
         (256, 64, 1, 0),
         (384, 128, 1, 1),
     )
@@ -153,8 +155,32 @@ def test_fixed_masks_remove_null_subcarriers(sample_lines):
     assert IMAG_FIRST is True
 
 
+def test_lltf_only_ht_packets_match_full_format_lltf(sample_lines):
+    line, _, _ = sample_lines
+    full = parse_csi_line(line)
+    assert full is not None
+    fields = line.split(",", 24)
+    lltf_values = full["raw_values"][:128].tolist()
+    fields[22] = "128"
+    lltf_only = parse_csi_line(
+        ",".join(fields[:24])
+        + ","
+        + json.dumps(json.dumps(lltf_values, separators=(",", ":")))
+    )
+
+    assert lltf_only is not None
+    assert is_supported_format(lltf_only)
+    assert lltf_only["htltf"] is None
+    np.testing.assert_array_equal(lltf_only["lltf"], full["lltf"])
+    np.testing.assert_array_equal(
+        subcarrier_mask(lltf_only, "lltf"),
+        subcarrier_mask(full, "lltf"),
+    )
+    assert subcarrier_mask(lltf_only, "htltf") is None
+
+
 def test_unknown_format_is_not_assigned_a_segment_or_mask():
-    packet = parse_csi_line(_make_line([1] * 128, sig_mode=1, bandwidth=1))
+    packet = parse_csi_line(_make_line([1] * 200, sig_mode=1, bandwidth=1))
 
     assert packet is not None
     assert not is_supported_format(packet)
