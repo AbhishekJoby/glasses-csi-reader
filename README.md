@@ -79,6 +79,30 @@ with h5py.File("capture.h5", "r") as recording:
     )
 ```
 
+## Export ESP32 Recordings To CSI-Bench
+
+Convert a recording into the 64-channel, 100 Hz CSI-Bench HDF5 layout. Output clips
+contain 500 frames by default; timestamps are read from `local_timestamp` when
+present, or from the `timestamps` dataset written by `esp32_stream.record`:
+
+```powershell
+python -m esp32_stream.export .\capture.h5 --out .\csi_bench --class Fall --env LivingRoom --start-id 29000 --notes "Sender by the sofa; receiver on the shelf"
+```
+
+Only complete clips without gaps longer than 50 ms are exported. Adjust the output
+rate, clip length, gap limit, and first session ID with `--rate`, `--clip-frames`,
+`--max-gap-ms`, and `--start-id`. Existing output files are never replaced. Each
+environment folder gets an appended `manifest.json` with source metadata and
+interpolation fractions. The optional `--events` JSON file labels clips by the
+intervals they fit wholly within, for example:
+
+```json
+[
+  {"start_s": 0, "end_s": 10, "class": "Nonfall"},
+  {"start_s": 10, "end_s": 15, "class": "Fall"}
+]
+```
+
 ## View Live Or Replayed CSI
 
 Open the live viewer from a serial port or replay a saved receiver log:

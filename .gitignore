@@ -1,3 +1,5 @@
 __pycache__
 FallDetection_DATA
 material
+*.h5
+/samples/Esp_Training_Data_Sample/
