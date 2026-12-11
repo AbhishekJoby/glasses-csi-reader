@@ -83,18 +83,28 @@ with h5py.File("capture.h5", "r") as recording:
 
 Convert a recording into the 64-channel, 100 Hz CSI-Bench HDF5 layout. Output clips
 contain 500 frames by default; timestamps are read from `local_timestamp` when
-present, or from the `timestamps` dataset written by `esp32_stream.record`:
+present, or from the `timestamps` dataset written by `esp32_stream.record`.
+`--env` must be an environment ID such as `E01`; describe the room and device
+positions in `--notes`. Specify the destination split for each export run:
 
 ```powershell
-python -m esp32_stream.export .\capture.h5 --out .\csi_bench --class Fall --env LivingRoom --start-id 29000 --notes "Sender by the sofa; receiver on the shelf"
+python -m esp32_stream.export .\capture.h5 --out .\csi_bench --class Fall --env E01 --split train --notes "Sender by the sofa; receiver on the shelf"
 ```
 
 Only complete clips without gaps longer than 50 ms are exported. Adjust the output
 rate, clip length, gap limit, and first session ID with `--rate`, `--clip-frames`,
-`--max-gap-ms`, and `--start-id`. Existing output files are never replaced. Each
-environment folder gets an appended `manifest.json` with source metadata and
-interpolation fractions. The optional `--events` JSON file labels clips by the
-intervals they fit wholly within, for example:
+`--max-gap-ms`, and `--start-id`. Without `--start-id`, IDs continue after the
+highest one already in the output root. IDs are unique across classes, and existing
+files are never replaced. Each environment folder gets an appended `manifest.json`.
+The exporter also appends `metadata/sample_metadata.csv` and creates or appends
+`splits/train_id.json`, `splits/val_id.json`, and `splits/test_id.json`. Keep the
+same recording in only one split. Warnings call out empty train/validation indexes,
+because the collaborator's loader may fall back to a random split if either is
+empty.
+
+An optional `--events` JSON file labels clips by the intervals they fit wholly
+within. With events, omit `--class`; each event interval needs a class, and clips
+start at the first grid frame at or after the interval start:
 
 ```json
 [
@@ -102,6 +112,15 @@ intervals they fit wholly within, for example:
   {"start_s": 10, "end_s": 15, "class": "Fall"}
 ]
 ```
+
+For example:
+
+```powershell
+python -m esp32_stream.export .\long_capture.h5 --out .\csi_bench --env E01 --split train --events .\events.json --notes "Sender by sofa; receiver on shelf"
+```
+
+The output folder contains generated dataset data and indexes, is ignored by git,
+and must not be committed.
 
 ## View Live Or Replayed CSI
 
