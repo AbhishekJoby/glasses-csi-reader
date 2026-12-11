@@ -1,9 +1,11 @@
 """Export recorded ESP32 CSI into the CSI-Bench 64-channel HDF5 layout."""
 
 import argparse
+import csv
 import json
 import logging
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -20,6 +22,9 @@ _ACTIVE_CHANNEL_INDICES = np.setdiff1d(
     np.arange(64), np.asarray(_NULL_CHANNEL_INDICES, dtype=np.intp)
 )
 _VALID_CLASSES = {"Fall", "Nonfall"}
+_VALID_SPLITS = {"train", "val", "test"}
+_METADATA_FIELDS = ("id", "device", "file_path")
+_SESSION_ID_PATTERN = re.compile(r"session_(\d+)(?:__|$)")
 
 
 @dataclass(frozen=True)
@@ -38,12 +43,31 @@ class ExportSummary:
 
 
 @dataclass(frozen=True)
-class _Clip:
-    output_path: Path
-    manifest_path: Path
+class _Recording:
+    path: Path
     amplitudes: np.ndarray
+    timestamps_us: np.ndarray
+    rssi: np.ndarray | None
+    source_attrs: dict
+    start_wall_clock_time: str | None
+
+
+@dataclass(frozen=True)
+class _Clip:
+    recording: _Recording
+    class_name: str
+    amplitudes: np.ndarray
+    start_offset_s: float
     interpolated_fraction: float
-    manifest_entry: dict
+    mean_rssi: float | None
+
+
+@dataclass(frozen=True)
+class _ExistingManifestEntry:
+    source_path: Path | None
+    start_wall_clock_time: str | None
+    split: str | None
+    file_id: str
 
 
 def _json_value(value):
@@ -58,24 +82,29 @@ def _json_value(value):
     raise TypeError(f"Unsupported HDF5 attribute value: {type(value).__name__}")
 
 
-def _read_recording(path: Path):
+def _read_recording(path: Path) -> _Recording:
     with h5py.File(path, "r") as recording:
         if "CSI_amps" not in recording:
             raise KeyError(f"{path} does not contain a root-level CSI_amps dataset")
         amplitudes = recording["CSI_amps"][...]
-        timestamp_name = "local_timestamp" if "local_timestamp" in recording else "timestamps"
+        timestamp_name = (
+            "local_timestamp" if "local_timestamp" in recording else "timestamps"
+        )
         if timestamp_name not in recording:
-            raise KeyError(
-                f"{path} does not contain local_timestamp or timestamps"
-            )
+            raise KeyError(f"{path} does not contain local_timestamp or timestamps")
         timestamps_us = recording[timestamp_name][...]
         rssi = recording["rssi"][...] if "rssi" in recording else None
-        attributes = {
+        source_attrs = {
             name: _json_value(recording.attrs[name])
             if name in recording.attrs
             else None
             for name in ("label", "effective_pps", "total_missing_ids")
         }
+        start_wall_clock_time = (
+            _json_value(recording.attrs["start_wall_clock_time"])
+            if "start_wall_clock_time" in recording.attrs
+            else None
+        )
 
     if amplitudes.ndim != 2 or amplitudes.shape[0] != len(_ACTIVE_CHANNEL_INDICES):
         raise ValueError(
@@ -87,7 +116,18 @@ def _read_recording(path: Path):
         raise ValueError(f"{path} CSI_amps contains negative values")
     if rssi is not None and (rssi.ndim != 1 or rssi.size != amplitudes.shape[1]):
         raise ValueError(f"{path} rssi must be one-dimensional and match CSI_amps")
-    return amplitudes, timestamps_us, rssi, attributes
+    if start_wall_clock_time is not None and not isinstance(
+        start_wall_clock_time, str
+    ):
+        start_wall_clock_time = str(start_wall_clock_time)
+    return _Recording(
+        path=path,
+        amplitudes=amplitudes,
+        timestamps_us=timestamps_us,
+        rssi=rssi,
+        source_attrs=source_attrs,
+        start_wall_clock_time=start_wall_clock_time,
+    )
 
 
 def _restore_null_channels(amplitudes: np.ndarray) -> np.ndarray:
@@ -96,210 +136,139 @@ def _restore_null_channels(amplitudes: np.ndarray) -> np.ndarray:
     return restored
 
 
-def _interpolated_frames(grid_us: np.ndarray, timestamps_us: np.ndarray) -> np.ndarray:
-    positions = np.searchsorted(timestamps_us, grid_us)
-    exact = np.zeros(grid_us.size, dtype=bool)
-    in_range = positions < timestamps_us.size
-    exact[in_range] = np.isclose(
-        timestamps_us[positions[in_range]], grid_us[in_range], rtol=0, atol=1e-6
-    )
-    previous = positions > 0
-    exact[previous] |= np.isclose(
-        timestamps_us[positions[previous] - 1],
-        grid_us[previous],
-        rtol=0,
-        atol=1e-6,
-    )
-    return ~exact
-
-
 def _invalid_gap_frames(
     grid_us: np.ndarray, timestamps_us: np.ndarray, max_gap_us: float
 ) -> np.ndarray:
     invalid = np.zeros(grid_us.size, dtype=bool)
-    gap_indices = np.flatnonzero(np.diff(timestamps_us) > max_gap_us)
-    for index in gap_indices:
+    for index in np.flatnonzero(np.diff(timestamps_us) > max_gap_us):
         invalid |= (grid_us > timestamps_us[index]) & (
             grid_us < timestamps_us[index + 1]
         )
     return invalid
 
 
-def _matching_class(
-    start_s: float, end_s: float, events: Sequence[EventInterval] | None
-) -> str | None:
-    if events is None:
-        return None
-    tolerance = 1e-9
-    for event in events:
-        if (
-            start_s + tolerance >= event.start_s
-            and end_s <= event.end_s + tolerance
-        ):
-            return event.class_name
-    return None
+def _make_clip(
+    recording: _Recording,
+    uniform: np.ndarray,
+    grid_us: np.ndarray,
+    first: int,
+    clip_frames: int,
+    rate: float,
+    class_name: str,
+) -> _Clip:
+    clip_start_us = float(grid_us[first])
+    clip_end_us = clip_start_us + clip_frames * (1_000_000.0 / rate)
+    first_packet = int(np.searchsorted(recording.timestamps_us, clip_start_us, side="left"))
+    last_packet = int(np.searchsorted(recording.timestamps_us, clip_end_us, side="left"))
+    real_packets = last_packet - first_packet
+    fraction = max(0.0, 1.0 - real_packets / clip_frames)
+    mean_rssi = None
+    if recording.rssi is not None and real_packets:
+        mean_rssi = float(np.mean(recording.rssi[first_packet:last_packet]))
+    return _Clip(
+        recording=recording,
+        class_name=class_name,
+        amplitudes=uniform[:, first : first + clip_frames, np.newaxis],
+        start_offset_s=(clip_start_us - float(recording.timestamps_us[0])) / 1_000_000,
+        interpolated_fraction=fraction,
+        mean_rssi=mean_rssi,
+    )
 
 
-def _load_manifest(path: Path) -> dict:
-    if not path.exists():
-        return {}
-    try:
-        with path.open("r", encoding="utf-8") as manifest_file:
-            manifest = json.load(manifest_file)
-    except (OSError, json.JSONDecodeError) as error:
-        raise ValueError(f"Cannot read manifest {path}: {error}") from error
-    if not isinstance(manifest, dict):
-        raise ValueError(f"Manifest must contain a JSON object: {path}")
-    return manifest
-
-
-def _save_manifest(path: Path, manifest: dict) -> None:
-    with path.open("w", encoding="utf-8", newline="\n") as manifest_file:
-        json.dump(manifest, manifest_file, indent=2, allow_nan=False)
-        manifest_file.write("\n")
-
-
-def export_recordings(
-    recording_paths: Sequence[Path | str],
-    output_dir: Path | str,
+def _plan_without_events(
+    recording: _Recording,
+    uniform: np.ndarray,
+    grid_us: np.ndarray,
+    invalid: np.ndarray,
     *,
     class_name: str,
-    env: str,
-    rate: float = 100,
-    clip_frames: int = 500,
-    max_gap_ms: float = 50,
-    start_id: int = 1,
-    events: Sequence[EventInterval] | None = None,
-    notes: str = "",
-) -> ExportSummary:
-    """Export complete, valid clips from one or more recorded HDF5 files."""
-    if class_name not in _VALID_CLASSES:
-        raise ValueError("class_name must be 'Fall' or 'Nonfall'")
-    if not env or env in {".", ".."} or "/" in env or "\\" in env:
-        raise ValueError("env must be a non-empty path component")
-    if not math.isfinite(rate) or rate <= 0:
-        raise ValueError("rate must be finite and positive")
-    if clip_frames < 1:
-        raise ValueError("clip_frames must be positive")
-    if not math.isfinite(max_gap_ms) or max_gap_ms <= 0:
-        raise ValueError("max_gap_ms must be finite and positive")
-    if start_id < 0:
-        raise ValueError("start_id must be nonnegative")
-    if not recording_paths:
-        raise ValueError("at least one recording path is required")
-    if events is not None and len(recording_paths) != 1:
-        raise ValueError("--events can only be used with one recording")
-
-    output_root = Path(output_dir).resolve()
-    sample_period_us = 1_000_000.0 / rate
-    max_gap_us = max_gap_ms * 1_000.0
-    next_id = start_id
-    all_output_paths: list[Path] = []
-    all_fractions: list[float] = []
-    total_accepted = 0
-    total_rejected = 0
-
-    for recording_path in recording_paths:
-        source_path = Path(recording_path).resolve()
-        amplitudes, timestamps_us, rssi, source_attrs = _read_recording(source_path)
-        restored = _restore_null_channels(amplitudes)
-        uniform, grid_us = resample_csi_amplitudes(
-            restored, timestamps_us, sample_period_us=sample_period_us
-        )
-        invalid = _invalid_gap_frames(grid_us, timestamps_us, max_gap_us)
-        interpolated = _interpolated_frames(grid_us, timestamps_us)
-        complete_clip_count = grid_us.size // clip_frames
-        source_start_us = float(timestamps_us[0])
-        clips: list[_Clip] = []
-        rejected = 0
-
-        for clip_index in range(complete_clip_count):
-            first = clip_index * clip_frames
-            last = first + clip_frames
-            if np.any(invalid[first:last]):
-                rejected += 1
-                continue
-
-            start_offset_s = (float(grid_us[first]) - source_start_us) / 1_000_000
-            end_offset_s = start_offset_s + clip_frames / rate
-            event_class = _matching_class(start_offset_s, end_offset_s, events)
-            if events is not None and event_class is None:
-                rejected += 1
-                continue
-            clip_class = class_name if event_class is None else event_class
-
-            env_dir = output_root / f"act_{clip_class}" / f"env_{env}"
-            device_dir = env_dir / "device_ESP32"
-            manifest_path = env_dir / "manifest.json"
-            filename = f"session_{next_id}__freq64.h5"
-            output_path = device_dir / filename
-            existing_manifest = _load_manifest(manifest_path)
-            if output_path.exists() or filename in existing_manifest:
-                raise FileExistsError(
-                    f"Refusing to overwrite existing output: {output_path}"
-                )
-
-            clip_rssi = None
-            if rssi is not None:
-                clip_mask = (timestamps_us >= grid_us[first]) & (
-                    timestamps_us < grid_us[first] + clip_frames * sample_period_us
-                )
-                if np.any(clip_mask):
-                    clip_rssi = float(np.mean(rssi[clip_mask]))
-
-            fraction = float(np.mean(interpolated[first:last]))
-            manifest_entry = {
-                "source_recording": str(source_path),
-                "start_offset_s": start_offset_s,
-                "interpolated_frame_fraction": fraction,
-                "mean_rssi": clip_rssi,
-                "source_attrs": source_attrs,
-                "notes": notes,
-            }
+    rate: float,
+    clip_frames: int,
+) -> tuple[list[_Clip], int]:
+    clips = []
+    rejected = 0
+    cursor = 0
+    while cursor + clip_frames <= grid_us.size:
+        bad_frames = np.flatnonzero(invalid[cursor : cursor + clip_frames])
+        if bad_frames.size == 0:
             clips.append(
-                _Clip(
-                    output_path=output_path,
-                    manifest_path=manifest_path,
-                    amplitudes=uniform[:, first:last, np.newaxis],
-                    interpolated_fraction=fraction,
-                    manifest_entry=manifest_entry,
+                _make_clip(
+                    recording, uniform, grid_us, cursor, clip_frames, rate, class_name
                 )
             )
-            next_id += 1
+            cursor += clip_frames
+            continue
 
-        manifests: dict[Path, dict] = {}
-        for clip in clips:
-            clip.output_path.parent.mkdir(parents=True, exist_ok=True)
-            with h5py.File(clip.output_path, "x") as output_file:
-                output_file.create_dataset(
-                    "CSI_amps",
-                    data=np.asarray(clip.amplitudes, dtype=np.float32),
-                    dtype=np.float32,
+        rejected += 1
+        first_invalid = cursor + int(bad_frames[0])
+        next_valid = np.flatnonzero(~invalid[first_invalid + 1 :])
+        if next_valid.size == 0:
+            break
+        cursor = first_invalid + 1 + int(next_valid[0])
+    return clips, rejected
+
+
+def _plan_with_events(
+    recording: _Recording,
+    uniform: np.ndarray,
+    grid_us: np.ndarray,
+    invalid: np.ndarray,
+    events: Sequence[EventInterval],
+    *,
+    rate: float,
+    clip_frames: int,
+) -> tuple[list[_Clip], int]:
+    clips = []
+    rejected = 0
+    source_start_us = float(recording.timestamps_us[0])
+    clip_duration_us = clip_frames * (1_000_000.0 / rate)
+    for event in events:
+        event_start_us = source_start_us + event.start_s * 1_000_000.0
+        event_end_us = source_start_us + event.end_s * 1_000_000.0
+        cursor = int(np.searchsorted(grid_us, event_start_us, side="left"))
+        interval_clips = []
+        had_gap = False
+        had_incomplete_recording_clip = False
+
+        while cursor < grid_us.size:
+            if grid_us[cursor] + clip_duration_us > event_end_us + 1e-6:
+                break
+            if cursor + clip_frames > grid_us.size:
+                had_incomplete_recording_clip = True
+                rejected += 1
+                break
+            if np.any(invalid[cursor : cursor + clip_frames]):
+                had_gap = True
+                rejected += 1
+            else:
+                interval_clips.append(
+                    _make_clip(
+                        recording,
+                        uniform,
+                        grid_us,
+                        cursor,
+                        clip_frames,
+                        rate,
+                        event.class_name,
+                    )
                 )
-            manifest = manifests.setdefault(
-                clip.manifest_path, _load_manifest(clip.manifest_path)
+            cursor += clip_frames
+
+        clips.extend(interval_clips)
+        if not interval_clips:
+            if had_gap:
+                reason = "gap intersects the candidate clip"
+            elif had_incomplete_recording_clip:
+                reason = "recording ends before the clip is complete"
+            else:
+                reason = "interval is too short for a complete clip"
+            logger.warning(
+                "Event interval %.3f-%.3f s yielded no clip: %s",
+                event.start_s,
+                event.end_s,
+                reason,
             )
-            manifest[clip.output_path.name] = clip.manifest_entry
-            all_output_paths.append(clip.output_path)
-            all_fractions.append(clip.interpolated_fraction)
-            if clip.interpolated_fraction > 0.15:
-                logger.warning(
-                    "%s has %.1f%% interpolated frames (limit: 15%%)",
-                    clip.output_path.name,
-                    clip.interpolated_fraction * 100,
-                )
-            total_accepted += 1
-
-        for manifest_path, manifest in manifests.items():
-            _save_manifest(manifest_path, manifest)
-        total_rejected += rejected
-
-    return ExportSummary(
-        output_paths=tuple(all_output_paths),
-        interpolated_fractions=tuple(all_fractions),
-        accepted_clips=total_accepted,
-        rejected_clips=total_rejected,
-    )
+    return clips, rejected
 
 
 def _load_events(path: Path) -> list[EventInterval]:
@@ -317,7 +286,7 @@ def _load_events(path: Path) -> list[EventInterval]:
             raise ValueError(f"Event {index} must be a JSON object")
         start_s = event.get("start_s")
         end_s = event.get("end_s")
-        event_class = event.get("class")
+        class_name = event.get("class")
         if (
             isinstance(start_s, bool)
             or not isinstance(start_s, (int, float))
@@ -331,9 +300,9 @@ def _load_events(path: Path) -> list[EventInterval]:
             raise ValueError(
                 f"Event {index} must have finite start_s >= 0 and end_s > start_s"
             )
-        if not isinstance(event_class, str) or event_class not in _VALID_CLASSES:
+        if not isinstance(class_name, str) or class_name not in _VALID_CLASSES:
             raise ValueError(f"Event {index} class must be 'Fall' or 'Nonfall'")
-        events.append(EventInterval(float(start_s), float(end_s), event_class))
+        events.append(EventInterval(float(start_s), float(end_s), class_name))
 
     events.sort(key=lambda event: event.start_s)
     if any(
@@ -344,25 +313,393 @@ def _load_events(path: Path) -> list[EventInterval]:
     return events
 
 
+def _load_manifest(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        with path.open("r", encoding="utf-8") as manifest_file:
+            manifest = json.load(manifest_file)
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"Cannot read manifest {path}: {error}") from error
+    if not isinstance(manifest, dict):
+        raise ValueError(f"Manifest must contain a JSON object: {path}")
+    return manifest
+
+
+def _load_split_ids(output_root: Path) -> dict[str, list[str]]:
+    split_ids = {}
+    for split in sorted(_VALID_SPLITS):
+        path = output_root / "splits" / f"{split}_id.json"
+        if not path.exists():
+            split_ids[split] = []
+            continue
+        try:
+            with path.open("r", encoding="utf-8") as split_file:
+                ids = json.load(split_file)
+        except (OSError, json.JSONDecodeError) as error:
+            raise ValueError(f"Cannot read split index {path}: {error}") from error
+        if not isinstance(ids, list) or any(not isinstance(item, str) for item in ids):
+            raise ValueError(f"Split index must contain a JSON list of strings: {path}")
+        if len(set(ids)) != len(ids):
+            raise ValueError(f"Split index contains duplicate IDs: {path}")
+        split_ids[split] = ids
+    return split_ids
+
+
+def _load_metadata(output_root: Path) -> tuple[list[str], list[dict]]:
+    path = output_root / "metadata" / "sample_metadata.csv"
+    if not path.exists():
+        return list(_METADATA_FIELDS), []
+    try:
+        with path.open("r", encoding="utf-8-sig", newline="") as metadata_file:
+            reader = csv.DictReader(metadata_file)
+            fields = reader.fieldnames
+            rows = list(reader)
+    except OSError as error:
+        raise ValueError(f"Cannot read metadata index {path}: {error}") from error
+    if fields is None or not set(_METADATA_FIELDS).issubset(fields):
+        raise ValueError(
+            f"Metadata index must have columns {', '.join(_METADATA_FIELDS)}: {path}"
+        )
+    ids = [row["id"] for row in rows]
+    if any(not item for item in ids) or len(set(ids)) != len(ids):
+        raise ValueError(f"Metadata index contains empty or duplicate IDs: {path}")
+    return fields, rows
+
+
+def _session_number(file_id: str) -> int | None:
+    match = _SESSION_ID_PATTERN.match(file_id)
+    return int(match.group(1)) if match else None
+
+
+def _load_existing_manifests(
+    output_root: Path, split_ids: dict[str, list[str]]
+) -> tuple[list[_ExistingManifestEntry], set[int]]:
+    id_to_split = {}
+    for split, ids in split_ids.items():
+        for file_id in ids:
+            if file_id in id_to_split and id_to_split[file_id] != split:
+                raise ValueError(f"ID {file_id!r} appears in multiple split indexes")
+            id_to_split[file_id] = split
+
+    entries = []
+    used_numbers = set()
+    if not output_root.exists():
+        return entries, used_numbers
+    for manifest_path in output_root.rglob("manifest.json"):
+        manifest = _load_manifest(manifest_path)
+        for filename, value in manifest.items():
+            if not isinstance(value, dict):
+                raise ValueError(
+                    f"Manifest entry must be a JSON object: {manifest_path}:{filename}"
+                )
+            file_id = Path(filename).stem
+            number = _session_number(file_id)
+            if number is not None:
+                used_numbers.add(number)
+            source_value = value.get("source_recording")
+            source_path = (
+                Path(source_value).resolve()
+                if isinstance(source_value, str) and source_value
+                else None
+            )
+            wall_clock = value.get("source_start_wall_clock_time")
+            if wall_clock is not None and not isinstance(wall_clock, str):
+                wall_clock = str(wall_clock)
+            split = value.get("split")
+            if split is None:
+                split = id_to_split.get(file_id)
+            if split is not None and split not in _VALID_SPLITS:
+                raise ValueError(
+                    f"Invalid split {split!r} in {manifest_path}:{filename}"
+                )
+            entries.append(
+                _ExistingManifestEntry(
+                    source_path=source_path,
+                    start_wall_clock_time=wall_clock,
+                    split=split,
+                    file_id=file_id,
+                )
+            )
+    return entries, used_numbers
+
+
+def _check_source_split(
+    recording: _Recording,
+    existing_entries: Sequence[_ExistingManifestEntry],
+    split: str,
+) -> None:
+    for entry in existing_entries:
+        same_path = entry.source_path == recording.path
+        same_start = (
+            recording.start_wall_clock_time is not None
+            and entry.start_wall_clock_time is not None
+            and recording.start_wall_clock_time == entry.start_wall_clock_time
+        )
+        if not (same_path or same_start):
+            continue
+        if entry.split is None:
+            raise ValueError(
+                f"{recording.path} already appears in the output but its split "
+                "cannot be determined from the manifest/index"
+            )
+        if entry.split != split:
+            raise ValueError(
+                f"{recording.path} already appears in split {entry.split!r}; "
+                f"refusing to add it to {split!r}"
+            )
+
+
+def _used_session_numbers(
+    output_root: Path,
+    used_numbers: set[int],
+    metadata_rows: Sequence[dict],
+    split_ids: dict[str, list[str]],
+) -> set[int]:
+    used = set(used_numbers)
+    for row in metadata_rows:
+        number = _session_number(row["id"])
+        if number is not None:
+            used.add(number)
+    for ids in split_ids.values():
+        for file_id in ids:
+            number = _session_number(file_id)
+            if number is not None:
+                used.add(number)
+    if output_root.exists():
+        for path in output_root.rglob("*.h5"):
+            number = _session_number(path.stem)
+            if number is not None:
+                used.add(number)
+    return used
+
+
+def _save_json(path: Path, value) -> None:
+    with path.open("w", encoding="utf-8", newline="\n") as output_file:
+        json.dump(value, output_file, indent=2, allow_nan=False)
+        output_file.write("\n")
+
+
+def _append_metadata(
+    path: Path, fields: Sequence[str], entries: Sequence[dict]
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_header = not path.exists()
+    with path.open("a", encoding="utf-8", newline="") as metadata_file:
+        writer = csv.DictWriter(metadata_file, fieldnames=fields)
+        if write_header:
+            writer.writeheader()
+        writer.writerows(entries)
+
+
+def export_recordings(
+    recording_paths: Sequence[Path | str],
+    output_dir: Path | str,
+    *,
+    split: str,
+    class_name: str | None = None,
+    env: str,
+    rate: float = 100,
+    clip_frames: int = 500,
+    max_gap_ms: float = 50,
+    start_id: int | None = None,
+    events: Sequence[EventInterval] | None = None,
+    notes: str = "",
+) -> ExportSummary:
+    """Export complete, valid clips and append the CSI-Bench dataset indexes."""
+    if split not in _VALID_SPLITS:
+        raise ValueError("split must be 'train', 'val', or 'test'")
+    if events is None:
+        if class_name not in _VALID_CLASSES:
+            raise ValueError("class_name must be 'Fall' or 'Nonfall' without events")
+    elif class_name is not None:
+        raise ValueError("class_name must not be specified with events")
+    if not re.fullmatch(r"E\d{2,}", env):
+        raise ValueError("env must be E followed by at least two digits")
+    if not math.isfinite(rate) or rate <= 0:
+        raise ValueError("rate must be finite and positive")
+    if isinstance(clip_frames, bool) or not isinstance(clip_frames, int) or clip_frames < 1:
+        raise ValueError("clip_frames must be a positive integer")
+    if not math.isfinite(max_gap_ms) or max_gap_ms <= 0:
+        raise ValueError("max_gap_ms must be finite and positive")
+    if start_id is not None and (
+        isinstance(start_id, bool) or not isinstance(start_id, int) or start_id < 0
+    ):
+        raise ValueError("start_id must be a nonnegative integer")
+    if not recording_paths:
+        raise ValueError("at least one recording path is required")
+    if events is not None and len(recording_paths) != 1:
+        raise ValueError("--events can only be used with one recording")
+
+    output_root = Path(output_dir).resolve()
+    sample_period_us = 1_000_000.0 / rate
+    max_gap_us = max_gap_ms * 1_000.0
+    split_ids = _load_split_ids(output_root)
+    metadata_fields, metadata_rows = _load_metadata(output_root)
+    existing_entries, manifest_ids = _load_existing_manifests(output_root, split_ids)
+    used_ids = _used_session_numbers(
+        output_root, manifest_ids, metadata_rows, split_ids
+    )
+
+    planned: list[_Clip] = []
+    rejected_clips = 0
+    for source in recording_paths:
+        recording = _read_recording(Path(source).resolve())
+        _check_source_split(recording, existing_entries, split)
+        restored = _restore_null_channels(recording.amplitudes)
+        uniform, grid_us = resample_csi_amplitudes(
+            restored, recording.timestamps_us, sample_period_us=sample_period_us
+        )
+        invalid = _invalid_gap_frames(
+            grid_us, recording.timestamps_us, max_gap_us
+        )
+        if events is None:
+            clips, rejected = _plan_without_events(
+                recording,
+                uniform,
+                grid_us,
+                invalid,
+                class_name=class_name,
+                rate=rate,
+                clip_frames=clip_frames,
+            )
+        else:
+            clips, rejected = _plan_with_events(
+                recording,
+                uniform,
+                grid_us,
+                invalid,
+                events,
+                rate=rate,
+                clip_frames=clip_frames,
+            )
+        planned.extend(clips)
+        rejected_clips += rejected
+
+    first_id = (
+        max(used_ids, default=0) + 1 if start_id is None else start_id
+    )
+    output_paths = []
+    interpolated_fractions = []
+    manifest_updates: dict[Path, dict] = {}
+    metadata_entries = []
+    split_updates = {name: list(ids) for name, ids in split_ids.items()}
+    for offset, clip in enumerate(planned):
+        session_id = first_id + offset
+        if session_id in used_ids:
+            raise FileExistsError(
+                f"Session ID {session_id} already exists in the output root"
+            )
+        file_id = f"session_{session_id}__freq64"
+        filename = f"{file_id}.h5"
+        environment = output_root / f"act_{clip.class_name}" / f"env_{env}"
+        output_path = environment / "device_ESP32" / filename
+        manifest_path = environment / "manifest.json"
+        manifest = manifest_updates.setdefault(
+            manifest_path, _load_manifest(manifest_path)
+        )
+        if output_path.exists() or filename in manifest:
+            raise FileExistsError(f"Refusing to overwrite existing output: {output_path}")
+        manifest[filename] = {
+            "source_recording": str(clip.recording.path),
+            "start_wall_clock_time": clip.recording.start_wall_clock_time,
+            "source_start_wall_clock_time": clip.recording.start_wall_clock_time,
+            "start_offset_s": clip.start_offset_s,
+            "interpolated_frame_fraction": clip.interpolated_fraction,
+            "mean_rssi": clip.mean_rssi,
+            "source_attrs": clip.recording.source_attrs,
+            "notes": notes,
+            "split": split,
+        }
+        metadata_entries.append(
+            {
+                "id": file_id,
+                "device": "ESP32",
+                "file_path": output_path.relative_to(output_root).as_posix(),
+            }
+        )
+        split_updates[split].append(file_id)
+        output_paths.append(output_path)
+        interpolated_fractions.append(clip.interpolated_fraction)
+
+    # Validate that the selected ID range and all index entries are unique before
+    # creating any output files.
+    allocated_ids = [entry["id"] for entry in metadata_entries]
+    if len(set(allocated_ids)) != len(allocated_ids):
+        raise FileExistsError("The export would allocate duplicate session IDs")
+    existing_metadata_ids = {row["id"] for row in metadata_rows}
+    if any(file_id in existing_metadata_ids for file_id in allocated_ids):
+        raise FileExistsError("An allocated session ID already exists in metadata")
+
+    for clip, output_path in zip(planned, output_paths):
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with h5py.File(output_path, "x") as output_file:
+            output_file.create_dataset(
+                "CSI_amps",
+                data=np.asarray(clip.amplitudes, dtype=np.float32),
+                dtype=np.float32,
+            )
+        if clip.interpolated_fraction > 0.15:
+            logger.warning(
+                "%s has %.1f%% interpolated frames (limit: 15%%)",
+                output_path.name,
+                clip.interpolated_fraction * 100,
+            )
+
+    for manifest_path, manifest in manifest_updates.items():
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        _save_json(manifest_path, manifest)
+
+    _append_metadata(
+        output_root / "metadata" / "sample_metadata.csv",
+        metadata_fields,
+        metadata_entries,
+    )
+    for split_name, ids in split_updates.items():
+        split_path = output_root / "splits" / f"{split_name}_id.json"
+        split_path.parent.mkdir(parents=True, exist_ok=True)
+        _save_json(split_path, ids)
+
+    for split_name in ("train", "val"):
+        if not split_updates[split_name]:
+            logger.warning(
+                "CSI-Bench %s split is empty; the collaborator loader may fall "
+                "back to a random split across all HDF5 files.",
+                split_name,
+            )
+
+    return ExportSummary(
+        output_paths=tuple(output_paths),
+        interpolated_fractions=tuple(interpolated_fractions),
+        accepted_clips=len(output_paths),
+        rejected_clips=rejected_clips,
+    )
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Export ESP32 CSI recordings as 64-channel CSI-Bench HDF5 clips."
+        description="Export ESP32 CSI recordings as CSI-Bench HDF5 clips."
     )
     parser.add_argument("recordings", nargs="+", type=Path)
     parser.add_argument("--out", type=Path, required=True, help="Output dataset root")
-    parser.add_argument(
-        "--class", dest="class_name", choices=sorted(_VALID_CLASSES), required=True
-    )
-    parser.add_argument("--env", required=True, help="Environment name")
+    parser.add_argument("--class", dest="class_name", choices=sorted(_VALID_CLASSES))
+    parser.add_argument("--env", required=True, help="Environment ID, e.g. E01")
+    parser.add_argument("--split", choices=sorted(_VALID_SPLITS), required=True)
     parser.add_argument("--rate", type=float, default=100, help="Output rate in Hz")
     parser.add_argument("--clip-frames", type=int, default=500)
     parser.add_argument("--max-gap-ms", type=float, default=50)
-    parser.add_argument("--start-id", type=int, default=1)
+    parser.add_argument(
+        "--start-id", type=int, help="First session ID; defaults to max existing ID + 1"
+    )
     parser.add_argument(
         "--events", type=Path, help="JSON event intervals for one recording"
     )
-    parser.add_argument("--notes", default="", help="Free-text recording notes")
+    parser.add_argument("--notes", default="", help="Free-text room/recording notes")
     args = parser.parse_args(argv)
+    if args.events is not None and args.class_name is not None:
+        parser.error("--class must not be specified with --events")
+    if args.events is None and args.class_name is None:
+        parser.error("--class is required when --events is not specified")
     if args.events is not None and len(args.recordings) != 1:
         parser.error("--events can only be used with one recording")
     return args
@@ -375,6 +712,7 @@ def main(argv: list[str] | None = None) -> None:
         summary = export_recordings(
             args.recordings,
             args.out,
+            split=args.split,
             class_name=args.class_name,
             env=args.env,
             rate=args.rate,
