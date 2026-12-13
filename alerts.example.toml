@@ -1,0 +1,25 @@
+# Real secrets are read only from environment variables.
+[cooldown]
+seconds = 60
+
+[watchdog]
+seconds = 30
+
+[channels.console]
+enabled = true
+
+[channels.sound]
+enabled = true
+
+[channels.log]
+enabled = true
+path = "alerts.jsonl"
+
+[channels.webhook]
+enabled = false
+url_env = "GLASSES_CSI_WEBHOOK_URL"
+
+[channels.telegram]
+enabled = false
+token_env = "GLASSES_CSI_TELEGRAM_BOT_TOKEN"
+chat_id_env = "GLASSES_CSI_TELEGRAM_CHAT_ID"
