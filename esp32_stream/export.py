@@ -501,7 +501,7 @@ def export_recordings(
     env: str,
     rate: float = 100,
     clip_frames: int = 500,
-    max_gap_ms: float = 50,
+    max_gap_ms: float = 100,
     start_id: int | None = None,
     events: Sequence[EventInterval] | None = None,
     notes: str = "",
@@ -687,7 +687,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--split", choices=sorted(_VALID_SPLITS), required=True)
     parser.add_argument("--rate", type=float, default=100, help="Output rate in Hz")
     parser.add_argument("--clip-frames", type=int, default=500)
-    parser.add_argument("--max-gap-ms", type=float, default=50)
+    parser.add_argument("--max-gap-ms", type=float, default=100)
     parser.add_argument(
         "--start-id", type=int, help="First session ID; defaults to max existing ID + 1"
     )

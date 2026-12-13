@@ -91,7 +91,7 @@ positions in `--notes`. Specify the destination split for each export run:
 python -m esp32_stream.export .\capture.h5 --out .\csi_bench --class Fall --env E01 --split train --notes "Sender by the sofa; receiver on the shelf"
 ```
 
-Only complete clips without gaps longer than 50 ms are exported. Adjust the output
+Only complete clips without gaps longer than 100 ms are exported. Adjust the output
 rate, clip length, gap limit, and first session ID with `--rate`, `--clip-frames`,
 `--max-gap-ms`, and `--start-id`. Without `--start-id`, IDs continue after the
 highest one already in the output root. IDs are unique across classes, and existing
