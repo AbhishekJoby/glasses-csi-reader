@@ -9,10 +9,11 @@ from pathlib import Path
 
 import numpy as np
 
-from esp32_stream.normalization import RollingZScoreNormalizer
+from esp32_stream.normalization import ProgressiveZScoreNormalizer
 from esp32_stream.parser import subcarrier_mask
 from esp32_stream.reader import CSIReader, CSIReplay
 from inference import FallDetector, StreamingFallTracker
+from preprocessing.median_filter import apply_median_filter
 from preprocessing.resample import resample_csi_amplitudes
 
 
@@ -28,6 +29,98 @@ def packet_amplitudes(packet: dict) -> np.ndarray:
     return amplitudes
 
 
+class IncrementalCausalResampler:
+    """Emit fixed 100 Hz frames at a grid anchored to the first packet."""
+
+    def __init__(self, max_gap_us: float = 100_000.0) -> None:
+        self.max_gap_us = max_gap_us
+        self.reset()
+
+    def reset(self, gap: bool = False) -> None:
+        self._previous_raw_timestamp: int | None = None
+        self._previous_unwrapped_timestamp: int | None = None
+        self._previous_frame: np.ndarray | None = None
+        self._next_grid_timestamp: int | None = None
+        if not hasattr(self, "gap_resets"):
+            self.gap_resets = 0
+        if gap:
+            self.gap_resets += 1
+
+    def _unwrap_timestamp(self, timestamp: int) -> int | None:
+        if self._previous_unwrapped_timestamp is None:
+            return timestamp
+        if self._previous_raw_timestamp is None:
+            return timestamp
+        delta = (timestamp - self._previous_raw_timestamp) & 0xFFFFFFFF
+        if delta > 0x80000000:
+            delta -= 0x100000000
+        unwrapped = self._previous_unwrapped_timestamp + delta
+        return unwrapped
+
+    def add_frame(
+        self, timestamp: int, frame: np.ndarray
+    ) -> tuple[list[np.ndarray], list[float]]:
+        frame = np.asarray(frame, dtype=np.float32)
+        unwrapped = self._unwrap_timestamp(timestamp)
+        if unwrapped is None:
+            return [], []
+
+        if self._previous_unwrapped_timestamp is not None:
+            delta = unwrapped - self._previous_unwrapped_timestamp
+            if delta > self.max_gap_us:
+                self.reset(gap=True)
+                self._previous_raw_timestamp = timestamp
+                self._previous_unwrapped_timestamp = unwrapped
+                self._previous_frame = frame
+                self._next_grid_timestamp = unwrapped + 10_000
+                return [frame.copy()], [float(unwrapped)]
+
+        if self._previous_unwrapped_timestamp is None:
+            self._previous_unwrapped_timestamp = unwrapped
+            self._previous_raw_timestamp = timestamp
+            self._previous_frame = frame
+            self._next_grid_timestamp = unwrapped + 10_000
+            return [frame.copy()], [float(unwrapped)]
+
+        if unwrapped <= self._previous_unwrapped_timestamp:
+            return [], []
+
+        previous_timestamp = self._previous_unwrapped_timestamp
+        previous_frame = self._previous_frame
+        if previous_frame is None:
+            self._previous_unwrapped_timestamp = unwrapped
+            self._previous_frame = frame
+            return [frame.copy()], [float(unwrapped)]
+
+        emitted_frames: list[np.ndarray] = []
+        emitted_times: list[float] = []
+        if self._next_grid_timestamp is None:
+            self._next_grid_timestamp = previous_timestamp
+
+        while self._next_grid_timestamp <= unwrapped:
+            grid = self._next_grid_timestamp
+            if grid < previous_timestamp:
+                grid = previous_timestamp
+            if previous_timestamp == unwrapped:
+                fraction = 1.0
+            else:
+                fraction = (grid - previous_timestamp) / (
+                    unwrapped - previous_timestamp
+                )
+            fraction = min(1.0, max(0.0, fraction))
+            interpolated = (
+                previous_frame + (frame - previous_frame) * fraction
+            ).astype(np.float32)
+            emitted_frames.append(interpolated)
+            emitted_times.append(float(grid))
+            self._next_grid_timestamp += 10_000
+
+        self._previous_unwrapped_timestamp = unwrapped
+        self._previous_raw_timestamp = timestamp
+        self._previous_frame = frame
+        return emitted_frames, emitted_times
+
+
 class LiveFallDetector:
     def __init__(
         self,
@@ -36,112 +129,106 @@ class LiveFallDetector:
         min_streak: int = 8,
         streak_mean_threshold: float = 0.85,
         max_gap_ms: float = 100.0,
+        detector=None,
     ) -> None:
-        self.detector = FallDetector(
+        self.detector = detector or FallDetector(
             checkpoint_path=checkpoint,
             device="cpu",
             fall_prob_threshold=window_threshold,
         )
-        self.normalizer = RollingZScoreNormalizer(warmup_frames=100, max_frames=500)
+        self.normalizer = ProgressiveZScoreNormalizer(
+            warmup_frames=100, max_frames=500
+        )
         self.tracker = StreamingFallTracker(
             min_consecutive_fall_windows=min_streak,
             streak_prob_threshold=streak_mean_threshold,
         )
         self.max_gap_us = max_gap_ms * 1000.0
-        self.timestamps: deque[int] = deque(maxlen=500)
-        self.raw_frames: deque[np.ndarray] = deque(maxlen=500)
-        self.resampled_frames: deque[np.ndarray] = deque(maxlen=500)
-        self.resampled_timestamps: deque[float] = deque(maxlen=500)
-        self.last_timestamp: int | None = None
+        self.resampler = IncrementalCausalResampler(max_gap_us=self.max_gap_us)
+        self.window_frames: deque[np.ndarray] = deque(maxlen=30)
         self.resets = 0
         self.alert_active = False
         self.total_windows = 0
         self.inference_seconds = 0.0
         self.fall_probabilities: list[float] = []
+        self.packet_count = 0
+        self.packet_rate_start = time.perf_counter()
+        self.last_status_wall = self.packet_rate_start
+        self.last_packet_timestamp: int | None = None
+        self.last_gap_resets = 0
+        self.window_frame_count = 0
 
     def reset(self) -> None:
         self.normalizer.reset()
         self.tracker.reset()
-        self.timestamps.clear()
-        self.raw_frames.clear()
-        self.resampled_frames.clear()
-        self.resampled_timestamps.clear()
-        self.last_timestamp = None
+        self.window_frames.clear()
         self.resets += 1
 
     def add_packet(self, packet: dict) -> dict | None:
         timestamp = int(packet["local_timestamp"])
-        if self.last_timestamp is not None:
-            delta = timestamp - self.last_timestamp
-            if delta < 0:
-                delta += 1 << 32
-            if delta * 1.0 > self.max_gap_us:
-                self.reset()
-        self.last_timestamp = timestamp
-
         frame = packet_amplitudes(packet)
-        self.raw_frames.append(frame[:, None])
-        self.timestamps.append(timestamp)
-        if len(self.raw_frames) >= 2:
-            amplitudes = np.stack(list(self.raw_frames), axis=1)[:, :, 0]
+        emitted, _ = self.resampler.add_frame(timestamp, frame)
+        if self.resampler.gap_resets != self.last_gap_resets:
+            self.normalizer.reset()
+            self.tracker.reset()
+            self.window_frames.clear()
+            self.resets += 1
+            self.last_gap_resets = self.resampler.gap_resets
+            self.window_frame_count = 0
+
+        self.packet_count += 1
+        last_state: dict | None = None
+        for resampled_frame in emitted:
+            self.normalizer.add_frame(resampled_frame)
+            self.window_frames.append(resampled_frame)
+            self.window_frame_count += 1
+            if len(self.window_frames) < 30:
+                continue
+            if (self.window_frame_count - 30) % 5 != 0:
+                continue
             try:
-                resampled, grid = resample_csi_amplitudes(
-                    amplitudes,
-                    np.asarray(list(self.timestamps), dtype=np.int64),
-                    sample_period_us=10_000.0,
+                raw_window = np.stack(list(self.window_frames), axis=-1)
+                cst_window = raw_window[None, :, :]
+                filtered = apply_median_filter(
+                    cst_window, window_size=5, time_axis=-1
                 )
+                normalized, _, _ = self.normalizer.normalize(filtered)
             except ValueError:
-                return None
-            self.resampled_frames = deque(
-                (resampled[:, i, None] for i in range(resampled.shape[1])), maxlen=500
+                continue
+
+            start = time.perf_counter()
+            is_fall, fall_prob = self.detector.predict_window(
+                normalized,
+                filter_window=1,
+                apply_filter=False,
             )
-            self.resampled_timestamps = deque(grid.tolist(), maxlen=500)
+            elapsed = time.perf_counter() - start
+            self.inference_seconds += elapsed
+            self.total_windows += 1
+            self.fall_probabilities.append(fall_prob)
+            last_state = self.tracker.update(is_fall, fall_prob)
 
-        if len(self.resampled_frames) < 30:
-            return None
+            if last_state["alert_triggered"] and not self.alert_active:
+                self.alert_active = True
+                last_state["alert_started"] = True
+            elif not last_state["alert_triggered"] and self.alert_active:
+                self.alert_active = False
+            elif last_state["alert_triggered"]:
+                last_state["alert_started"] = False
+            else:
+                last_state["alert_started"] = False
+        return last_state
 
-        raw_window = np.stack(list(self.resampled_frames)[-30:], axis=1)
-        if raw_window.shape[-1] < 30:
-            return None
+    def packet_rate(self) -> float:
+        elapsed = max(time.perf_counter() - self.packet_rate_start, 1e-6)
+        return self.packet_count / elapsed
 
-        cst = raw_window[:, :, None] if raw_window.ndim == 2 else raw_window
-        cst = cst.reshape(64, 30, 1)
-        raw_normalizer = np.stack(
-            list(self.resampled_frames)[-500:], axis=1
-        ).astype(np.float32)
-        raw_normalizer = raw_normalizer[:, :, None]
-        self.normalizer.raw_frames = deque(
-            (raw_normalizer[:, i, :] for i in range(raw_normalizer.shape[1])),
-            maxlen=500,
+    def average_inference_seconds(self) -> float:
+        return (
+            self.inference_seconds / self.total_windows
+            if self.total_windows
+            else 0.0
         )
-        if len(self.normalizer.raw_frames) < 100:
-            return None
-
-        raw_prefix = np.stack(
-            list(self.normalizer.raw_frames), axis=1
-        ).astype(np.float32)
-        mean = float(raw_prefix.mean())
-        std = float(raw_prefix.std())
-
-        filtered = cst.transpose(2, 0, 1)
-        start = time.perf_counter()
-        is_fall, fall_prob = self.detector.predict_window(
-            filtered,
-            filter_window=5,
-            ref_mean=mean,
-            ref_std=std,
-        )
-        elapsed = time.perf_counter() - start
-        self.inference_seconds += elapsed
-        self.total_windows += 1
-        self.fall_probabilities.append(fall_prob)
-
-        state = self.tracker.update(is_fall, fall_prob)
-        if state["alert_triggered"] and not self.alert_active:
-            self.alert_active = True
-        elif not state["alert_triggered"] and self.alert_active:
-            self.alert_active = False
-        return state
 
 
 def parse_args() -> argparse.Namespace:
@@ -173,6 +260,7 @@ def main() -> None:
         else CSIReader(args.port, baud=args.baud)
     )
     with stream:
+        status_wall = time.perf_counter()
         for packet in stream:
             try:
                 state = live.add_packet(packet)
@@ -180,13 +268,36 @@ def main() -> None:
                 print(f"Skipped packet: {error}")
                 continue
             if state is not None:
-                if state["alert_triggered"] and live.alert_active:
+                if state.get("alert_started", False):
                     print(
                         f"ALERT P(Fall)={state['fall_prob']:.4f} "
                         f"streak={state['consecutive_falls']} "
                         f"streak_mean={state['current_streak_avg']:.4f}"
                     )
-                    live.alert_active = False
+            now = time.perf_counter()
+            if now - status_wall >= 1.0:
+                packets_per_second = live.packet_rate()
+                inference_seconds = live.average_inference_seconds()
+                windows_per_second = (
+                    live.total_windows / max(now - live.packet_rate_start, 1e-6)
+                )
+                print(
+                    f"STATUS packet_rate={packets_per_second:.1f}/s "
+                    f"gap_resets={live.resets} "
+                    f"windows={live.total_windows} "
+                    f"windows/s={windows_per_second:.1f} "
+                    f"inference_ms={inference_seconds * 1000:.2f}"
+                )
+                if inference_seconds >= 0.050:
+                    print("WARNING: inference cannot keep up with 20 windows/s")
+                status_wall = now
+        elapsed = time.perf_counter() - live.packet_rate_start
+        print(
+            f"REPLAY SUMMARY windows={live.total_windows} "
+            f"windows/s={live.total_windows / max(elapsed, 1e-6):.1f} "
+            f"inference_ms={live.average_inference_seconds() * 1000:.2f} "
+            f"gap_resets={live.resets}"
+        )
 
 
 if __name__ == "__main__":

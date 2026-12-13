@@ -73,6 +73,8 @@ def evaluate(
     window_predicted: list[int] = []
     recording_actual: list[int] = []
     recording_window_predicted: list[int] = []
+    predict_file_actual: list[int] = []
+    predict_file_predicted: list[int] = []
     details: list[dict] = []
 
     for recording, label, recording_id in rows:
@@ -97,12 +99,19 @@ def evaluate(
 
         recording_actual.append(label)
         recording_window_predicted.append(int(live_alert))
+        predict_file_actual.append(label)
+        predict_file_predicted.append(
+            int(result["final_prediction"] == "FALL DETECTED")
+        )
         details.append(
             {
                 "id": recording_id,
                 "label": label,
                 "window_count": len(predictions),
                 "live_streak_prediction": int(live_alert),
+                "predict_file_prediction": int(
+                    result["final_prediction"] == "FALL DETECTED"
+                ),
             }
         )
 
@@ -110,6 +119,9 @@ def evaluate(
         "per_window": confusion(window_actual, window_predicted),
         "live_streak_per_recording": confusion(
             recording_actual, recording_window_predicted
+        ),
+        "predict_file_per_recording": confusion(
+            predict_file_actual, predict_file_predicted
         ),
         "recordings": details,
     }
