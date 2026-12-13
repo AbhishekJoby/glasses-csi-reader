@@ -115,3 +115,33 @@ def window_csi_amplitudes(
         frame_ranges.append((start_idx, end_idx))
 
     return windows, frame_ranges, num_packets
+
+
+def window_csi_amplitudes_progressive(
+    amplitudes: np.ndarray,
+    window_size: int = 30,
+    stride: int = 5,
+    filter_window: int = 5,
+) -> tuple[list[np.ndarray], list[tuple[int, int]], int]:
+    """Create windows using the retrained model's progressive raw-prefix z-score."""
+    cst = to_cst_tensor(amplitudes).astype(np.float32, copy=False)
+    num_packets = cst.shape[-1]
+    windows: list[np.ndarray] = []
+    frame_ranges: list[tuple[int, int]] = []
+
+    for start_idx in range(0, num_packets - window_size + 1, stride):
+        end_idx = start_idx + window_size
+        window = cst[:, :, start_idx:end_idx]
+        filtered = apply_median_filter(
+            window, window_size=filter_window, time_axis=-1
+        )
+        stats = cst[:, :, max(0, end_idx - 500):end_idx]
+        mean = float(stats.mean())
+        std = float(stats.std())
+        normalized = ((filtered - mean) / (std + 1e-6)).astype(
+            np.float32, copy=False
+        )
+        windows.append(normalized)
+        frame_ranges.append((start_idx, end_idx))
+
+    return windows, frame_ranges, num_packets

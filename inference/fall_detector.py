@@ -7,6 +7,7 @@ from preprocessing import (
     load_csi_amplitudes,
     prepare_live_window,
     window_csi_amplitudes,
+    window_csi_amplitudes_progressive,
 )
 
 
@@ -220,16 +221,33 @@ class FallDetector:
             min_consecutive_fall_windows = max(8, int(ws / st) + 2)
 
         amplitudes = load_csi_amplitudes(h5_path)
-        windows, frame_ranges, num_packets = window_csi_amplitudes(
-            amplitudes,
-            window_size=ws,
-            stride=st,
-            apply_filter=True,
-            filter_window=fw,
-            norm=self.norm,
-            layout=self.layout,
-            causal_filter=(self.layout == "cst"),
+        normalization = (
+            self.config.get("normalization", {})
+            if isinstance(self.config, dict)
+            else {}
         )
+        progressive = (
+            isinstance(normalization, dict)
+            and normalization.get("mode") == "progressive"
+        )
+        if progressive:
+            windows, frame_ranges, num_packets = window_csi_amplitudes_progressive(
+                amplitudes,
+                window_size=ws,
+                stride=st,
+                filter_window=fw,
+            )
+        else:
+            windows, frame_ranges, num_packets = window_csi_amplitudes(
+                amplitudes,
+                window_size=ws,
+                stride=st,
+                apply_filter=True,
+                filter_window=fw,
+                norm=self.norm,
+                layout=self.layout,
+                causal_filter=(self.layout == "cst"),
+            )
 
         if not windows:
             return {

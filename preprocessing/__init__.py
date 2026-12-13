@@ -14,6 +14,7 @@ from preprocessing.transforms import (
     select_subcarrier_trace,
     to_cst_tensor,
     window_csi_amplitudes,
+    window_csi_amplitudes_progressive,
 )
 
 __all__ = [
@@ -28,4 +29,5 @@ __all__ = [
     "select_subcarrier_trace",
     "to_cst_tensor",
     "window_csi_amplitudes",
+    "window_csi_amplitudes_progressive",
 ]

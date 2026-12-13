@@ -124,8 +124,8 @@ class IncrementalCausalResampler:
 class LiveFallDetector:
     def __init__(
         self,
-        checkpoint: str = "checkpoints/esp32_fall_model.pth",
-        window_threshold: float = 0.75,
+        checkpoint: str = "checkpoints/best_checkpoint_v2.pth",
+        window_threshold: float = 0.80,
         min_streak: int = 8,
         streak_mean_threshold: float = 0.85,
         max_gap_ms: float = 100.0,
@@ -157,6 +157,7 @@ class LiveFallDetector:
         self.last_packet_timestamp: int | None = None
         self.last_gap_resets = 0
         self.window_frame_count = 0
+        self.alert_count = 0
 
     def reset(self) -> None:
         self.normalizer.reset()
@@ -211,6 +212,7 @@ class LiveFallDetector:
             if last_state["alert_triggered"] and not self.alert_active:
                 self.alert_active = True
                 last_state["alert_started"] = True
+                self.alert_count += 1
             elif not last_state["alert_triggered"] and self.alert_active:
                 self.alert_active = False
             elif last_state["alert_triggered"]:
@@ -237,8 +239,8 @@ def parse_args() -> argparse.Namespace:
     source.add_argument("--replay", type=Path)
     source.add_argument("--port")
     parser.add_argument("--baud", type=int, default=921600)
-    parser.add_argument("--checkpoint", default="checkpoints/esp32_fall_model.pth")
-    parser.add_argument("--window-threshold", type=float, default=0.75)
+    parser.add_argument("--checkpoint", default="checkpoints/best_checkpoint_v2.pth")
+    parser.add_argument("--window-threshold", type=float, default=0.80)
     parser.add_argument("--min-streak", type=int, default=8)
     parser.add_argument("--streak-mean-threshold", type=float, default=0.85)
     parser.add_argument("--max-gap-ms", type=float, default=100.0)
@@ -292,10 +294,17 @@ def main() -> None:
                     print("WARNING: inference cannot keep up with 20 windows/s")
                 status_wall = now
         elapsed = time.perf_counter() - live.packet_rate_start
+        fall_range = (
+            f"{min(live.fall_probabilities):.6f}-{max(live.fall_probabilities):.6f}"
+            if live.fall_probabilities
+            else "n/a"
+        )
         print(
             f"REPLAY SUMMARY windows={live.total_windows} "
             f"windows/s={live.total_windows / max(elapsed, 1e-6):.1f} "
             f"inference_ms={live.average_inference_seconds() * 1000:.2f} "
+            f"P_fall_range={fall_range} "
+            f"alerts={live.alert_count} "
             f"gap_resets={live.resets}"
         )
 

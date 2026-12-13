@@ -5,6 +5,8 @@ import torch
 from esp32_stream.normalization import RollingZScoreNormalizer
 from inference import FallDetector, StreamingFallTracker
 from preprocessing import apply_median_filter, to_cst_tensor
+from preprocessing.transforms import window_csi_amplitudes_progressive
+from scipy.ndimage import median_filter
 
 
 def test_median_filter_supports_2d_and_3d_time_axes():
@@ -36,6 +38,28 @@ def test_cst_layout_and_rolling_normalizer_synthetic():
     assert normalized.shape == (1, 64, 30)
     assert mean == pytest.approx(49.5)
     assert std > 0
+
+
+def test_progressive_normalization_matches_export_reference_formula():
+    rng = np.random.default_rng(123)
+    amplitudes = rng.normal(size=(64, 500, 1)).astype(np.float32)
+    windows, frame_ranges, frame_count = window_csi_amplitudes_progressive(
+        amplitudes,
+        window_size=30,
+        stride=5,
+        filter_window=5,
+    )
+    cst = amplitudes.transpose(2, 0, 1)
+    for index, (start, end) in enumerate(frame_ranges[:10]):
+        filtered = median_filter(
+            cst[:, :, start:end],
+            size=(1, 1, 5),
+            mode="nearest",
+        )
+        stats = cst[:, :, max(0, end - 500):end]
+        expected = (filtered - stats.mean()) / (stats.std() + 1e-6)
+        np.testing.assert_allclose(windows[index], expected, rtol=0, atol=0)
+    assert frame_count == 500
 
 
 def test_streaming_tracker_alert_starts_once_per_streak():
