@@ -14,6 +14,13 @@ Wi-Fi hardware capture -> CSI parser -> preprocessing/features -> fall-detection
 
 The preview expects an HDF5 file with a root-level `CSI_amps` dataset shaped `(channels, time)` or `(channels, time, antennas)`. It filters along time and plots one subcarrier before and after filtering. The `csiread` parser examples are separate: they read hardware-specific capture files into CSI arrays, and do not automatically convert those arrays into the preview pipeline's HDF5 format.
 
+## Alert Dispatch
+
+The `alerts` package is a research-prototype notifier for fall events, alert clearing,
+watchdog/offline state, webhook delivery, Telegram delivery, console output, sound,
+and local JSONL logging. It is not a certified medical or emergency device and must
+not be relied on for safety. See [docs/alerts.md](docs/alerts.md).
+
 ## Attribution And Forking
 
 This repository contains code and examples based on [citysu/csiread](https://github.com/citysu/csiread). Some parser functions and examples have been modified locally for this project's needs; those changes are not changes to the upstream `csiread` package. The upstream project is MIT-licensed; see its [license](https://github.com/citysu/csiread/blob/master/LICENSE.md). The origins of other bundled material are recorded in [material/README.md](material/README.md).
