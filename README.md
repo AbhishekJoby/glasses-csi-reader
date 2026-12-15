@@ -200,3 +200,15 @@ The returned shape is packet/time by subcarrier by receive antenna by transmit a
 - `readdemo.py`: example parsers for the bundled hardware capture formats.
 - `examples/`: CSI parsing and analysis examples, including locally modified code.
 - `material/`: sample captures and supporting materials; see its README for provenance.
+
+## Contributing
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before making changes and [docs/architecture.md](docs/architecture.md) for how the modules and data pipeline fit together. Never commit recordings, dataset files, model checkpoints, or secrets to this public repository.
+
+Install the local git `pre-commit` and `pre-push` safety hooks (`tools/install_hooks.ps1` on Windows or `tools/install_hooks.sh` on POSIX shells), and run the guard and tests manually with:
+
+```powershell
+python tools/repo_guard.py --all
+python -m pytest
+```
+

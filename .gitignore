@@ -4,6 +4,10 @@ material
 *.h5
 /samples/Esp_Training_Data_Sample/
 /csi_bench/
-abhiram_export
-checkpoints
+checkpoints/
+abhiram_export/
+csi_bench/
+*.pth
+*.npz
+*.zip
 alerts.toml
