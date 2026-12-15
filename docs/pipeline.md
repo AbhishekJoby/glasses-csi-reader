@@ -34,7 +34,7 @@ Copy-Item .\alerts.example.toml .\alerts.toml
 If using webhook or Telegram channels in `alerts.toml`, set secrets via environment variables in PowerShell:
 
 ```powershell
-$env:GLASSES_CSI_WEBHOOK_URL = "https://example.invalid/webhook"
+$env:GLASSES_CSI_WEBHOOK_URL = "<webhook-url>"
 $env:GLASSES_CSI_TELEGRAM_BOT_TOKEN = "<bot-token>"
 $env:GLASSES_CSI_TELEGRAM_CHAT_ID = "<chat-id>"
 ```
