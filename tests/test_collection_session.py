@@ -2,15 +2,17 @@
 
 import json
 import queue
+import threading
 import time
 from pathlib import Path
 
 import h5py
 import numpy as np
 
+import collection.session as collection_session
 from collection.session import _TimestampUnwrapper, run_guided_session
 from esp32_stream.export import _load_events, export_recordings
-from esp32_stream.reader import ReaderStats
+from esp32_stream.reader import CSIReplay, ReaderStats
 
 
 class _SyntheticStream:
@@ -105,6 +107,57 @@ def test_guided_session_events_export_one_clip_per_kept_trial(tmp_path):
     )
     assert exported.accepted_clips == len(events)
     assert len(exported.output_paths) == len(events)
+
+
+def test_guided_session_with_realtime_csi_replay_records_two_trials(tmp_path, monkeypatch):
+    sample_log = Path(__file__).parents[1] / "samples" / "esp32s3_raw.log"
+    replay_log = tmp_path / "realtime.log"
+    replay_log.write_text(sample_log.read_text(encoding="utf-8", errors="replace"), encoding="utf-8")
+    stream = CSIReplay(replay_log, queue_size=8192, realtime=True)
+    original_start = stream.start
+    wait_entered = threading.Event()
+    start_gate = threading.Event()
+
+    def delayed_start():
+        assert wait_entered.wait(timeout=2)
+        start_gate.wait(timeout=0.1)
+        return original_start()
+
+    stream.start = delayed_start
+    original_wait = collection_session._ObservedStream.wait_until
+    gate_release_scheduled = threading.Event()
+
+    def start_after_wait_begins(observed, elapsed_us, timeout):
+        wait_entered.set()
+        if not gate_release_scheduled.is_set():
+            gate_release_scheduled.set()
+            threading.Timer(0.05, start_gate.set).start()
+        return original_wait(observed, elapsed_us, timeout)
+
+    monkeypatch.setattr(collection_session._ObservedStream, "wait_until", start_after_wait_begins)
+    answers = iter(["y", "y"])
+
+    recording_path, events_path, session_path = run_guided_session(
+        stream,
+        tmp_path / "realtime.h5",
+        person_code="P01",
+        environment_id="E01",
+        sender_position="shelf",
+        receiver_position="desk",
+        notes="sample replay only",
+        trials=["sit", "stand"],
+        input_fn=lambda _prompt: next(answers),
+        sleep_fn=lambda _seconds: None,
+        cue_fn=lambda: None,
+        countdown_seconds=1,
+    )
+
+    assert recording_path.is_file()
+    assert session_path.is_file()
+    events = json.loads(events_path.read_text(encoding="utf-8"))
+    session = json.loads(session_path.read_text(encoding="utf-8"))
+    assert len(events) == 2
+    assert [item["status"] for item in session["trials"]] == ["kept", "kept"]
 
 
 def test_guided_session_refuses_to_overwrite_any_output(tmp_path):

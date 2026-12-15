@@ -118,7 +118,9 @@ class _ObservedStream:
         with self._condition:
             while self._latest_elapsed_us is None or self._latest_elapsed_us < elapsed_us:
                 queue_has_packets = not self.source._queue.empty()
-                if not self.thread.is_alive() and not queue_has_packets:
+                thread = self.thread
+                thread_has_started = not hasattr(thread, "ident") or thread.ident is not None
+                if thread_has_started and not thread.is_alive() and not queue_has_packets:
                     return False
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
