@@ -20,10 +20,10 @@ from tools.make_synthetic_replay import generate_synthetic_replay
 
 
 class _StubFallDetector:
-    """Deterministic threshold detector for pipeline testing (no checkpoint needed)."""
+    """Deterministic threshold detector for normalized windows (no checkpoint needed)."""
 
-    def __init__(self, amplitude_threshold: float = 15.0) -> None:
-        self.amplitude_threshold = amplitude_threshold
+    def __init__(self, zscore_threshold: float = 0.8) -> None:
+        self.zscore_threshold = zscore_threshold
 
     def predict_window(
         self,
@@ -33,7 +33,7 @@ class _StubFallDetector:
         ref_mean: float | None = None,
         ref_std: float | None = None,
     ) -> tuple[bool, float]:
-        if float(np.mean(window_st_or_cst)) > self.amplitude_threshold:
+        if float(np.mean(window_st_or_cst)) > self.zscore_threshold:
             return True, 0.92
         return False, 0.05
 
@@ -118,7 +118,7 @@ def test_live_detect_end_to_end_with_stub_detector_and_webhook(tmp_path, monkeyp
     monkeypatch.setattr(
         live_detect,
         "FallDetector",
-        lambda *args, **kwargs: _StubFallDetector(amplitude_threshold=15.0),
+        lambda *args, **kwargs: _StubFallDetector(zscore_threshold=0.8),
     )
 
     try:
@@ -237,7 +237,7 @@ def test_live_detect_without_alerts_config_keeps_legacy_behavior(tmp_path, monke
     monkeypatch.setattr(
         live_detect,
         "FallDetector",
-        lambda *args, **kwargs: _StubFallDetector(amplitude_threshold=15.0),
+        lambda *args, **kwargs: _StubFallDetector(zscore_threshold=0.8),
     )
 
     main(["--replay", str(replay_path)])
@@ -251,8 +251,13 @@ def test_live_detect_real_detector_on_quiet_synthetic_part(tmp_path):
     if not candidates:
         pytest.skip("checkpoints/ has no .pth checkpoint")
 
-    preferred = checkpoint_dir / "esp32_fall_model.pth"
-    checkpoint = preferred if preferred.is_file() else candidates[0]
+    preferred = checkpoint_dir / "best_checkpoint_v2.pth"
+    fallback = checkpoint_dir / "esp32_fall_model.pth"
+    checkpoint = (
+        preferred
+        if preferred.is_file()
+        else (fallback if fallback.is_file() else candidates[0])
+    )
 
     # Quiet-only replay (~2.0s at 90 pps -> ~180 packets, clears 100-frame warmup).
     full_log = tmp_path / "full_synthetic.log"
@@ -277,3 +282,62 @@ def test_live_detect_real_detector_on_quiet_synthetic_part(tmp_path):
     assert all(0.0 <= p <= 1.0 for p in live.fall_probabilities)
     assert [e for e in emitted if e["type"] == "fall_alert"] == []
     assert events_out.is_file()
+
+
+def test_main_uses_queue_size_8192_and_sample_log_scores_stride_5_windows(monkeypatch):
+    sample_log = Path("samples/esp32s3_raw.log")
+    if not sample_log.is_file():
+        pytest.skip("samples/esp32s3_raw.log not present")
+
+    captured: dict[str, object] = {}
+    real_replay = live_detect.CSIReplay
+
+    def tracking_replay(path, *args, **kwargs):
+        captured["replay_queue_size"] = kwargs.get("queue_size")
+        stream = real_replay(path, *args, **kwargs)
+        captured["stream"] = stream
+        return stream
+
+    orig_live_cls = live_detect.LiveFallDetector
+
+    def tracking_live(*args, **kwargs):
+        instance = orig_live_cls(
+            *args, detector=_StubFallDetector(zscore_threshold=10.0), **kwargs
+        )
+        captured["live"] = instance
+        return instance
+
+    monkeypatch.setattr(live_detect, "CSIReplay", tracking_replay)
+    monkeypatch.setattr(live_detect, "LiveFallDetector", tracking_live)
+
+    live_detect.main(["--replay", str(sample_log)])
+
+    assert captured["replay_queue_size"] == 8192
+    live = captured["live"]
+    assert live.packet_count == 2234
+    assert live.resets == 0
+    assert 550 <= live.total_windows <= 610
+
+
+def test_gap_reset_emits_alert_cleared_when_streak_active():
+    class _AlwaysFallStub:
+        def predict_window(self, window_st_or_cst, **kwargs):
+            return True, 0.92
+
+    live = LiveFallDetector(detector=_AlwaysFallStub(), min_streak=8, source="replay")
+    for i in range(180):
+        csi = np.ones(64, dtype=np.complex64) * 5.0
+        live.add_packet({"local_timestamp": i * 10_000, "lltf": csi})
+
+    events_before_gap = live.pop_events()
+    assert [e["type"] for e in events_before_gap] == ["fall_alert"]
+
+    # Gap > 100 ms triggers reset and emits alert_cleared.
+    live.add_packet(
+        {
+            "local_timestamp": 180 * 10_000 + 200_000,
+            "lltf": np.ones(64, dtype=np.complex64) * 5.0,
+        }
+    )
+    events_after_gap = live.pop_events()
+    assert any(e["type"] == "alert_cleared" for e in events_after_gap)
