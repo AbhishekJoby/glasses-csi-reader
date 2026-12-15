@@ -95,19 +95,27 @@ present, or from the `timestamps` dataset written by `esp32_stream.record`.
 positions in `--notes`. Specify the destination split for each export run:
 
 ```powershell
-python -m esp32_stream.export .\capture.h5 --out .\csi_bench --class Fall --env E01 --split train --notes "Sender by the sofa; receiver on the shelf"
+python -m esp32_stream.export .\capture.h5 --out .\csi_bench --class Fall --env E01 --split train --person P01 --notes "Sender by the sofa; receiver on the shelf"
 ```
 
 Only complete clips without gaps longer than 100 ms are exported. Adjust the output
-rate, clip length, gap limit, and first session ID with `--rate`, `--clip-frames`,
-`--max-gap-ms`, and `--start-id`. Without `--start-id`, IDs continue after the
-highest one already in the output root. IDs are unique across classes, and existing
-files are never replaced. Each environment folder gets an appended `manifest.json`.
-The exporter also appends `metadata/sample_metadata.csv` and creates or appends
-`splits/train_id.json`, `splits/val_id.json`, and `splits/test_id.json`. Keep the
-same recording in only one split. Warnings call out empty train/validation indexes,
-because the collaborator's loader may fall back to a random split if either is
-empty.
+rate, clip length, gap limit, first session ID, participant code, and lock wait with
+`--rate`, `--clip-frames`, `--max-gap-ms`, `--start-id`, `--person`, and `--lock-timeout`.
+Without `--start-id`, IDs continue after the highest one already in the output root.
+IDs are unique across classes, and existing files are never replaced. An exclusive
+`.export.lock` file serializes concurrent exports into the same output root, and files
+are staged and replaced atomically with `.export_journal.json` recovery and partial-run
+detection.
+
+Pass `--person CODE` (for example `P01`, never a real name) or place a sidecar
+`<recording>.session.json` next to the recording; the participant code is recorded in
+`manifest.json` and the exporter refuses to place the same recording or person into
+more than one split (older manifests without `"person"` remain readable). Each
+environment folder gets an appended `manifest.json`. The exporter also appends
+`metadata/sample_metadata.csv` and creates or appends `splits/train_id.json`,
+`splits/val_id.json`, and `splits/test_id.json`. Keep the same recording and person in
+only one split. Warnings call out empty train/validation indexes, because the
+collaborator's loader may fall back to a random split if either is empty.
 
 An optional `--events` JSON file labels clips by the intervals they fit wholly
 within. With events, omit `--class`; each event interval needs a class, and clips
