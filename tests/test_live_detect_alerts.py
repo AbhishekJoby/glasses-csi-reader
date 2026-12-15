@@ -341,3 +341,41 @@ def test_gap_reset_emits_alert_cleared_when_streak_active():
     )
     events_after_gap = live.pop_events()
     assert any(e["type"] == "alert_cleared" for e in events_after_gap)
+
+
+def test_live_fall_detector_avoids_double_normalization_for_zscore_detector():
+    from preprocessing.transforms import prepare_live_window
+
+    seen: list[np.ndarray] = []
+
+    class _ZScoreDetectorStub:
+        norm = "zscore"
+
+        def predict_window(
+            self,
+            window_st_or_cst,
+            filter_window=None,
+            apply_filter=True,
+            ref_mean=None,
+            ref_std=None,
+        ):
+            prepared = prepare_live_window(
+                window_st_or_cst,
+                apply_filter=apply_filter,
+                filter_window=filter_window or 5,
+                norm=self.norm,
+                ref_mean=ref_mean,
+                ref_std=ref_std,
+            )
+            seen.append(prepared)
+            return False, 0.1
+
+    live = LiveFallDetector(detector=_ZScoreDetectorStub())
+    for i in range(150):
+        # Ramp amplitude from 1 to 150 so window mean != progressive mean.
+        csi = np.ones(64, dtype=np.complex64) * float(i + 1)
+        live.add_packet({"local_timestamp": i * 10_000, "lltf": csi})
+
+    assert seen
+    # Prepared window must preserve positive progressive z-score rather than re-centering to 0.
+    assert float(np.mean(seen[-1])) > 0.5

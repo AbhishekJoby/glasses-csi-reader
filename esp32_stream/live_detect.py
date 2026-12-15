@@ -249,15 +249,24 @@ class LiveFallDetector:
                 filtered = apply_median_filter(
                     cst_window, window_size=5, time_axis=-1
                 )
-                normalized, _, _ = self.normalizer.normalize(filtered)
+                normalized, mean, std = self.normalizer.normalize(filtered)
             except ValueError:
                 continue
 
+            # FallDetector.predict_window applies self.norm internally via prepare_live_window;
+            # pass unnormalized filtered frames + ref_mean/ref_std to avoid double z-scoring.
+            window_input = (
+                filtered
+                if getattr(self.detector, "norm", None) in {"zscore", "legacy"}
+                else normalized
+            )
             start = time.perf_counter()
             is_fall, fall_prob = self.detector.predict_window(
-                normalized,
+                window_input,
                 filter_window=1,
                 apply_filter=False,
+                ref_mean=mean,
+                ref_std=std,
             )
             elapsed = time.perf_counter() - start
             self.inference_seconds += elapsed
