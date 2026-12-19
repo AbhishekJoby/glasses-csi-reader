@@ -42,6 +42,16 @@ def dispatch_stream(dispatcher: AlertDispatcher, stream: TextIO) -> None:
                 print(f"Invalid event: {error}", file=sys.stderr)
     finally:
         stop.set()
+        thread.join(timeout=0.1)
+        dispatcher.notify(
+            {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "type": "system_offline",
+                "p_fall": None,
+                "streak": None,
+                "source": "SYSTEM OFFLINE",
+            }
+        )
 
 
 def parse_args() -> argparse.Namespace:
