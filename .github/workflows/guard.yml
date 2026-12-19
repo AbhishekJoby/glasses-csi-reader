@@ -1,0 +1,28 @@
+name: Repo Guard and Tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  guard-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run repository safety guard
+        run: python tools/repo_guard.py --all
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt numpy scipy matplotlib h5py
+
+      - name: Run test suite
+        run: python -m pytest

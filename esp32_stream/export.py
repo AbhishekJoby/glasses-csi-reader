@@ -5,7 +5,9 @@ import csv
 import json
 import logging
 import math
+import os
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -25,6 +27,16 @@ _VALID_CLASSES = {"Fall", "Nonfall"}
 _VALID_SPLITS = {"train", "val", "test"}
 _METADATA_FIELDS = ("id", "device", "file_path")
 _SESSION_ID_PATTERN = re.compile(r"session_(\d+)(?:__|$)")
+_PERSON_CODE_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
+_SESSION_PERSON_KEYS = (
+    "person_code",
+    "person",
+    "participant_code",
+    "participant_id",
+    "participant",
+)
+_LOCK_FILENAME = ".export.lock"
+_JOURNAL_FILENAME = ".export_journal.json"
 
 
 @dataclass(frozen=True)
@@ -50,6 +62,7 @@ class _Recording:
     rssi: np.ndarray | None
     source_attrs: dict
     start_wall_clock_time: str | None
+    person_code: str | None
 
 
 @dataclass(frozen=True)
@@ -66,8 +79,92 @@ class _Clip:
 class _ExistingManifestEntry:
     source_path: Path | None
     start_wall_clock_time: str | None
+    person_code: str | None
     split: str | None
     file_id: str
+
+
+class _OutputRootLock:
+    """Cross-platform exclusive lock file around output-root allocation and writes."""
+
+    def __init__(self, output_root: Path, timeout_s: float = 10.0) -> None:
+        self.lock_path = output_root / _LOCK_FILENAME
+        self.timeout_s = timeout_s
+        self._acquired = False
+
+    def __enter__(self) -> "_OutputRootLock":
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + self.timeout_s
+        while True:
+            try:
+                fd = os.open(
+                    self.lock_path,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                )
+            except FileExistsError as error:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Export lock {self.lock_path} is held by another process "
+                        f"(timed out after {self.timeout_s:.1f}s)"
+                    ) from error
+                time.sleep(0.05)
+            else:
+                try:
+                    os.write(
+                        fd,
+                        json.dumps(
+                            {"pid": os.getpid(), "created_at": time.time()}
+                        ).encode("utf-8"),
+                    )
+                finally:
+                    os.close(fd)
+                self._acquired = True
+                return self
+
+    def __exit__(self, *_) -> None:
+        if self._acquired:
+            self.lock_path.unlink(missing_ok=True)
+            self._acquired = False
+
+
+def _validate_person_code(code: str) -> str:
+    if not isinstance(code, str) or not _PERSON_CODE_PATTERN.fullmatch(code):
+        raise ValueError(
+            f"person code must match [A-Za-z0-9_-]+ (like P01, never a name), got {code!r}"
+        )
+    return code
+
+
+def _resolve_person_code(recording_path: Path, cli_person: str | None) -> str | None:
+    validated_cli = _validate_person_code(cli_person) if cli_person is not None else None
+    session_path = recording_path.with_suffix(".session.json")
+    session_person: str | None = None
+    if session_path.is_file():
+        try:
+            with session_path.open("r", encoding="utf-8") as session_file:
+                session_data = json.load(session_file)
+        except (OSError, json.JSONDecodeError) as error:
+            raise ValueError(
+                f"Cannot read session metadata {session_path}: {error}"
+            ) from error
+        if not isinstance(session_data, dict):
+            raise ValueError(f"Session metadata must be a JSON object: {session_path}")
+        for key in _SESSION_PERSON_KEYS:
+            value = session_data.get(key)
+            if isinstance(value, str) and value.strip():
+                session_person = _validate_person_code(value.strip())
+                break
+
+    if (
+        validated_cli is not None
+        and session_person is not None
+        and validated_cli != session_person
+    ):
+        raise ValueError(
+            f"Conflicting person codes for {recording_path}: "
+            f"--person={validated_cli!r} vs {session_path.name}={session_person!r}"
+        )
+    return validated_cli if validated_cli is not None else session_person
 
 
 def _json_value(value):
@@ -82,7 +179,8 @@ def _json_value(value):
     raise TypeError(f"Unsupported HDF5 attribute value: {type(value).__name__}")
 
 
-def _read_recording(path: Path) -> _Recording:
+def _read_recording(path: Path, *, cli_person: str | None = None) -> _Recording:
+    person_code = _resolve_person_code(path, cli_person)
     with h5py.File(path, "r") as recording:
         if "CSI_amps" not in recording:
             raise KeyError(f"{path} does not contain a root-level CSI_amps dataset")
@@ -127,6 +225,7 @@ def _read_recording(path: Path) -> _Recording:
         rssi=rssi,
         source_attrs=source_attrs,
         start_wall_clock_time=start_wall_clock_time,
+        person_code=person_code,
     )
 
 
@@ -413,10 +512,19 @@ def _load_existing_manifests(
                 raise ValueError(
                     f"Invalid split {split!r} in {manifest_path}:{filename}"
                 )
+            raw_person = value.get("person")
+            if not (isinstance(raw_person, str) and raw_person.strip()):
+                raw_person = value.get("person_code")
+            person_code = (
+                raw_person.strip()
+                if isinstance(raw_person, str) and raw_person.strip()
+                else None
+            )
             entries.append(
                 _ExistingManifestEntry(
                     source_path=source_path,
                     start_wall_clock_time=wall_clock,
+                    person_code=person_code,
                     split=split,
                     file_id=file_id,
                 )
@@ -436,16 +544,26 @@ def _check_source_split(
             and entry.start_wall_clock_time is not None
             and recording.start_wall_clock_time == entry.start_wall_clock_time
         )
-        if not (same_path or same_start):
+        same_person = (
+            recording.person_code is not None
+            and entry.person_code is not None
+            and recording.person_code == entry.person_code
+        )
+        if not (same_path or same_start or same_person):
             continue
+        label = (
+            f"Person {recording.person_code!r}"
+            if same_person and not (same_path or same_start)
+            else str(recording.path)
+        )
         if entry.split is None:
             raise ValueError(
-                f"{recording.path} already appears in the output but its split "
+                f"{label} already appears in the output but its split "
                 "cannot be determined from the manifest/index"
             )
         if entry.split != split:
             raise ValueError(
-                f"{recording.path} already appears in split {entry.split!r}; "
+                f"{label} already appears in split {entry.split!r}; "
                 f"refusing to add it to {split!r}"
             )
 
@@ -474,22 +592,105 @@ def _used_session_numbers(
     return used
 
 
+def _temp_path(target: Path) -> Path:
+    return target.with_name(f".{target.name}.{os.getpid()}.tmp")
+
+
 def _save_json(path: Path, value) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _temp_path(path)
+    try:
+        with tmp.open("w", encoding="utf-8", newline="\n") as output_file:
+            json.dump(value, output_file, indent=2, allow_nan=False)
+            output_file.write("\n")
+            output_file.flush()
+            os.fsync(output_file.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _write_json_file(path: Path, value) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8", newline="\n") as output_file:
         json.dump(value, output_file, indent=2, allow_nan=False)
         output_file.write("\n")
+        output_file.flush()
+        os.fsync(output_file.fileno())
 
 
-def _append_metadata(
-    path: Path, fields: Sequence[str], entries: Sequence[dict]
+def _write_csv_file(
+    path: Path, fields: Sequence[str], rows: Sequence[dict]
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    write_header = not path.exists()
-    with path.open("a", encoding="utf-8", newline="") as metadata_file:
+    with path.open("w", encoding="utf-8", newline="") as metadata_file:
         writer = csv.DictWriter(metadata_file, fieldnames=fields)
-        if write_header:
-            writer.writeheader()
-        writer.writerows(entries)
+        writer.writeheader()
+        writer.writerows(rows)
+        metadata_file.flush()
+        os.fsync(metadata_file.fileno())
+
+
+def _cleanup_temp_files(output_root: Path) -> None:
+    if not output_root.exists():
+        return
+    for temp_file in output_root.rglob("*.tmp"):
+        if temp_file.is_file():
+            temp_file.unlink(missing_ok=True)
+
+
+def _recover_partial_export(output_root: Path) -> None:
+    if not output_root.exists():
+        return
+    journal_path = output_root / _JOURNAL_FILENAME
+    if journal_path.is_file():
+        try:
+            journal = _load_manifest(journal_path)
+            raw_moves = journal.get("moves", [])
+            moves = [(Path(src), Path(dst)) for src, dst in raw_moves]
+        except (OSError, TypeError, ValueError) as error:
+            raise ValueError(
+                f"Corrupt export journal {journal_path}; inspect output root: {error}"
+            ) from error
+
+        if moves and all(src.is_file() or dst.is_file() for src, dst in moves):
+            logger.warning(
+                "Recovering interrupted export from %s (%d files)",
+                journal_path,
+                len(moves),
+            )
+            for src, dst in moves:
+                if src.is_file():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(src, dst)
+        else:
+            logger.warning(
+                "Rolling back incomplete export journal %s",
+                journal_path,
+            )
+            for src, dst in moves:
+                src.unlink(missing_ok=True)
+                if dst.suffix == ".h5" and dst.is_file():
+                    dst.unlink(missing_ok=True)
+        journal_path.unlink(missing_ok=True)
+
+    _cleanup_temp_files(output_root)
+
+    split_ids = _load_split_ids(output_root)
+    _, metadata_rows = _load_metadata(output_root)
+    metadata_id_set = {row["id"] for row in metadata_rows}
+    split_id_set = {file_id for ids in split_ids.values() for file_id in ids}
+    disk_h5_ids = {
+        path.stem
+        for path in output_root.rglob("*.h5")
+        if not path.name.startswith(".")
+    }
+    unindexed = (disk_h5_ids - metadata_id_set) | (disk_h5_ids - split_id_set)
+    if unindexed:
+        raise ValueError(
+            f"Partial or inconsistent earlier export detected in {output_root}: "
+            f"HDF5 clip(s) missing from indexes: {sorted(unindexed)}"
+        )
 
 
 def export_recordings(
@@ -501,10 +702,12 @@ def export_recordings(
     env: str,
     rate: float = 100,
     clip_frames: int = 500,
-    max_gap_ms: float = 50,
+    max_gap_ms: float = 100,
     start_id: int | None = None,
     events: Sequence[EventInterval] | None = None,
     notes: str = "",
+    person: str | None = None,
+    lock_timeout_s: float = 10.0,
 ) -> ExportSummary:
     """Export complete, valid clips and append the CSI-Bench dataset indexes."""
     if split not in _VALID_SPLITS:
@@ -530,143 +733,182 @@ def export_recordings(
         raise ValueError("at least one recording path is required")
     if events is not None and len(recording_paths) != 1:
         raise ValueError("--events can only be used with one recording")
+    if person is not None:
+        _validate_person_code(person)
+    if not math.isfinite(lock_timeout_s) or lock_timeout_s < 0:
+        raise ValueError("lock_timeout_s must be finite and nonnegative")
 
     output_root = Path(output_dir).resolve()
     sample_period_us = 1_000_000.0 / rate
     max_gap_us = max_gap_ms * 1_000.0
-    split_ids = _load_split_ids(output_root)
-    metadata_fields, metadata_rows = _load_metadata(output_root)
-    existing_entries, manifest_ids = _load_existing_manifests(output_root, split_ids)
-    used_ids = _used_session_numbers(
-        output_root, manifest_ids, metadata_rows, split_ids
-    )
 
-    planned: list[_Clip] = []
-    rejected_clips = 0
-    for source in recording_paths:
-        recording = _read_recording(Path(source).resolve())
-        _check_source_split(recording, existing_entries, split)
-        restored = _restore_null_channels(recording.amplitudes)
-        uniform, grid_us = resample_csi_amplitudes(
-            restored, recording.timestamps_us, sample_period_us=sample_period_us
+    with _OutputRootLock(output_root, timeout_s=lock_timeout_s):
+        _recover_partial_export(output_root)
+        split_ids = _load_split_ids(output_root)
+        metadata_fields, metadata_rows = _load_metadata(output_root)
+        existing_entries, manifest_ids = _load_existing_manifests(
+            output_root, split_ids
         )
-        invalid = _invalid_gap_frames(
-            grid_us, recording.timestamps_us, max_gap_us
+        used_ids = _used_session_numbers(
+            output_root, manifest_ids, metadata_rows, split_ids
         )
-        if events is None:
-            clips, rejected = _plan_without_events(
-                recording,
-                uniform,
-                grid_us,
-                invalid,
-                class_name=class_name,
-                rate=rate,
-                clip_frames=clip_frames,
-            )
-        else:
-            clips, rejected = _plan_with_events(
-                recording,
-                uniform,
-                grid_us,
-                invalid,
-                events,
-                rate=rate,
-                clip_frames=clip_frames,
-            )
-        planned.extend(clips)
-        rejected_clips += rejected
 
-    first_id = (
-        max(used_ids, default=0) + 1 if start_id is None else start_id
-    )
-    output_paths = []
-    interpolated_fractions = []
-    manifest_updates: dict[Path, dict] = {}
-    metadata_entries = []
-    split_updates = {name: list(ids) for name, ids in split_ids.items()}
-    for offset, clip in enumerate(planned):
-        session_id = first_id + offset
-        if session_id in used_ids:
-            raise FileExistsError(
-                f"Session ID {session_id} already exists in the output root"
+        planned: list[_Clip] = []
+        rejected_clips = 0
+        for source in recording_paths:
+            recording = _read_recording(
+                Path(source).resolve(), cli_person=person
             )
-        file_id = f"session_{session_id}__freq64"
-        filename = f"{file_id}.h5"
-        environment = output_root / f"act_{clip.class_name}" / f"env_{env}"
-        output_path = environment / "device_ESP32" / filename
-        manifest_path = environment / "manifest.json"
-        manifest = manifest_updates.setdefault(
-            manifest_path, _load_manifest(manifest_path)
+            _check_source_split(recording, existing_entries, split)
+            restored = _restore_null_channels(recording.amplitudes)
+            uniform, grid_us = resample_csi_amplitudes(
+                restored, recording.timestamps_us, sample_period_us=sample_period_us
+            )
+            invalid = _invalid_gap_frames(
+                grid_us, recording.timestamps_us, max_gap_us
+            )
+            if events is None:
+                clips, rejected = _plan_without_events(
+                    recording,
+                    uniform,
+                    grid_us,
+                    invalid,
+                    class_name=class_name,
+                    rate=rate,
+                    clip_frames=clip_frames,
+                )
+            else:
+                clips, rejected = _plan_with_events(
+                    recording,
+                    uniform,
+                    grid_us,
+                    invalid,
+                    events,
+                    rate=rate,
+                    clip_frames=clip_frames,
+                )
+            planned.extend(clips)
+            rejected_clips += rejected
+
+        first_id = (
+            max(used_ids, default=0) + 1 if start_id is None else start_id
         )
-        if output_path.exists() or filename in manifest:
-            raise FileExistsError(f"Refusing to overwrite existing output: {output_path}")
-        manifest[filename] = {
-            "source_recording": str(clip.recording.path),
-            "start_wall_clock_time": clip.recording.start_wall_clock_time,
-            "source_start_wall_clock_time": clip.recording.start_wall_clock_time,
-            "start_offset_s": clip.start_offset_s,
-            "interpolated_frame_fraction": clip.interpolated_fraction,
-            "mean_rssi": clip.mean_rssi,
-            "source_attrs": clip.recording.source_attrs,
-            "notes": notes,
-            "split": split,
-        }
-        metadata_entries.append(
-            {
-                "id": file_id,
-                "device": "ESP32",
-                "file_path": output_path.relative_to(output_root).as_posix(),
+        output_paths = []
+        interpolated_fractions = []
+        manifest_updates: dict[Path, dict] = {}
+        metadata_entries = []
+        split_updates = {name: list(ids) for name, ids in split_ids.items()}
+        for offset, clip in enumerate(planned):
+            session_id = first_id + offset
+            if session_id in used_ids:
+                raise FileExistsError(
+                    f"Session ID {session_id} already exists in the output root"
+                )
+            file_id = f"session_{session_id}__freq64"
+            filename = f"{file_id}.h5"
+            environment = output_root / f"act_{clip.class_name}" / f"env_{env}"
+            output_path = environment / "device_ESP32" / filename
+            manifest_path = environment / "manifest.json"
+            manifest = manifest_updates.setdefault(
+                manifest_path, _load_manifest(manifest_path)
+            )
+            if output_path.exists() or filename in manifest:
+                raise FileExistsError(
+                    f"Refusing to overwrite existing output: {output_path}"
+                )
+            manifest[filename] = {
+                "source_recording": str(clip.recording.path),
+                "start_wall_clock_time": clip.recording.start_wall_clock_time,
+                "source_start_wall_clock_time": clip.recording.start_wall_clock_time,
+                "start_offset_s": clip.start_offset_s,
+                "interpolated_frame_fraction": clip.interpolated_fraction,
+                "mean_rssi": clip.mean_rssi,
+                "source_attrs": clip.recording.source_attrs,
+                "person": clip.recording.person_code,
+                "notes": notes,
+                "split": split,
             }
-        )
-        split_updates[split].append(file_id)
-        output_paths.append(output_path)
-        interpolated_fractions.append(clip.interpolated_fraction)
-
-    # Validate that the selected ID range and all index entries are unique before
-    # creating any output files.
-    allocated_ids = [entry["id"] for entry in metadata_entries]
-    if len(set(allocated_ids)) != len(allocated_ids):
-        raise FileExistsError("The export would allocate duplicate session IDs")
-    existing_metadata_ids = {row["id"] for row in metadata_rows}
-    if any(file_id in existing_metadata_ids for file_id in allocated_ids):
-        raise FileExistsError("An allocated session ID already exists in metadata")
-
-    for clip, output_path in zip(planned, output_paths):
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        with h5py.File(output_path, "x") as output_file:
-            output_file.create_dataset(
-                "CSI_amps",
-                data=np.asarray(clip.amplitudes, dtype=np.float32),
-                dtype=np.float32,
+            metadata_entries.append(
+                {
+                    "id": file_id,
+                    "device": "ESP32",
+                    "file_path": output_path.relative_to(output_root).as_posix(),
+                }
             )
-        if clip.interpolated_fraction > 0.15:
-            logger.warning(
-                "%s has %.1f%% interpolated frames (limit: 15%%)",
-                output_path.name,
-                clip.interpolated_fraction * 100,
+            split_updates[split].append(file_id)
+            output_paths.append(output_path)
+            interpolated_fractions.append(clip.interpolated_fraction)
+
+        # Validate that the selected ID range and all index entries are unique before
+        # creating any output files.
+        allocated_ids = [entry["id"] for entry in metadata_entries]
+        if len(set(allocated_ids)) != len(allocated_ids):
+            raise FileExistsError("The export would allocate duplicate session IDs")
+        existing_metadata_ids = {row["id"] for row in metadata_rows}
+        if any(file_id in existing_metadata_ids for file_id in allocated_ids):
+            raise FileExistsError("An allocated session ID already exists in metadata")
+
+        staged_moves: list[tuple[Path, Path]] = []
+        journal_path = output_root / _JOURNAL_FILENAME
+        committed_journal = False
+        try:
+            for clip, output_path in zip(planned, output_paths):
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_h5 = _temp_path(output_path)
+                staged_moves.append((tmp_h5, output_path))
+                with h5py.File(tmp_h5, "w") as output_file:
+                    output_file.create_dataset(
+                        "CSI_amps",
+                        data=np.asarray(clip.amplitudes, dtype=np.float32),
+                        dtype=np.float32,
+                    )
+                if clip.interpolated_fraction > 0.15:
+                    logger.warning(
+                        "%s has %.1f%% interpolated frames (limit: 15%%)",
+                        output_path.name,
+                        clip.interpolated_fraction * 100,
+                    )
+
+            for manifest_path, manifest in manifest_updates.items():
+                tmp_manifest = _temp_path(manifest_path)
+                staged_moves.append((tmp_manifest, manifest_path))
+                _write_json_file(tmp_manifest, manifest)
+
+            metadata_path = output_root / "metadata" / "sample_metadata.csv"
+            tmp_metadata = _temp_path(metadata_path)
+            staged_moves.append((tmp_metadata, metadata_path))
+            _write_csv_file(
+                tmp_metadata, metadata_fields, [*metadata_rows, *metadata_entries]
             )
 
-    for manifest_path, manifest in manifest_updates.items():
-        manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        _save_json(manifest_path, manifest)
+            for split_name, ids in split_updates.items():
+                split_path = output_root / "splits" / f"{split_name}_id.json"
+                tmp_split = _temp_path(split_path)
+                staged_moves.append((tmp_split, split_path))
+                _write_json_file(tmp_split, ids)
 
-    _append_metadata(
-        output_root / "metadata" / "sample_metadata.csv",
-        metadata_fields,
-        metadata_entries,
-    )
-    for split_name, ids in split_updates.items():
-        split_path = output_root / "splits" / f"{split_name}_id.json"
-        split_path.parent.mkdir(parents=True, exist_ok=True)
-        _save_json(split_path, ids)
-
-    for split_name in ("train", "val"):
-        if not split_updates[split_name]:
-            logger.warning(
-                "CSI-Bench %s split is empty; the collaborator loader may fall "
-                "back to a random split across all HDF5 files.",
-                split_name,
+            _save_json(
+                journal_path,
+                {"moves": [[str(src), str(dst)] for src, dst in staged_moves]},
             )
+            committed_journal = True
+
+            for src, dst in staged_moves:
+                os.replace(src, dst)
+            journal_path.unlink(missing_ok=True)
+        except Exception:
+            if not committed_journal:
+                for src, _ in staged_moves:
+                    src.unlink(missing_ok=True)
+            raise
+
+        for split_name in ("train", "val"):
+            if not split_updates[split_name]:
+                logger.warning(
+                    "CSI-Bench %s split is empty; the collaborator loader may fall "
+                    "back to a random split across all HDF5 files.",
+                    split_name,
+                )
 
     return ExportSummary(
         output_paths=tuple(output_paths),
@@ -687,7 +929,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--split", choices=sorted(_VALID_SPLITS), required=True)
     parser.add_argument("--rate", type=float, default=100, help="Output rate in Hz")
     parser.add_argument("--clip-frames", type=int, default=500)
-    parser.add_argument("--max-gap-ms", type=float, default=50)
+    parser.add_argument("--max-gap-ms", type=float, default=100)
     parser.add_argument(
         "--start-id", type=int, help="First session ID; defaults to max existing ID + 1"
     )
@@ -695,6 +937,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--events", type=Path, help="JSON event intervals for one recording"
     )
     parser.add_argument("--notes", default="", help="Free-text room/recording notes")
+    parser.add_argument(
+        "--person",
+        default=None,
+        help="Participant code (e.g. P01, never a name); overrides absent session JSON",
+    )
+    parser.add_argument(
+        "--lock-timeout",
+        type=float,
+        default=10.0,
+        help="Seconds to wait for the output-root export lock (default: 10)",
+    )
     args = parser.parse_args(argv)
     if args.events is not None and args.class_name is not None:
         parser.error("--class must not be specified with --events")
@@ -721,6 +974,8 @@ def main(argv: list[str] | None = None) -> None:
             start_id=args.start_id,
             events=events,
             notes=args.notes,
+            person=args.person,
+            lock_timeout_s=args.lock_timeout,
         )
     except (FileNotFoundError, FileExistsError, KeyError, OSError, TypeError, ValueError) as error:
         raise SystemExit(str(error)) from error

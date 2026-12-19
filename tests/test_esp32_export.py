@@ -3,18 +3,22 @@
 import csv
 import json
 import logging
+import os
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import h5py
 import numpy as np
 import pytest
 
+from esp32_stream import export as export_module
 from esp32_stream.export import (
     EventInterval,
     _NULL_CHANNEL_INDICES,
     _load_events,
     export_recordings,
+    main as export_main,
 )
 from esp32_stream.parser import _NULL_SUBCARRIER_INDICES
 
@@ -321,3 +325,202 @@ def test_cli_events_file_accepts_class_per_interval(tmp_path):
 
 def test_null_channel_indices_match_parser_lltf_mask():
     assert _NULL_CHANNEL_INDICES == _NULL_SUBCARRIER_INDICES[("lltf", 64)]
+
+
+def test_concurrent_exports_serialize_and_lock_timeout_errors(tmp_path):
+    first = tmp_path / "rec_a.h5"
+    second = tmp_path / "rec_b.h5"
+    _write_recording(first, duration_s=10, start_wall_clock_time="ts-a")
+    _write_recording(second, duration_s=10, start_wall_clock_time="ts-b")
+    output = tmp_path / "concurrent"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(
+            _export,
+            first,
+            output,
+            class_name="Fall",
+            env="E01",
+            split="train",
+            person="P01",
+        )
+        f2 = pool.submit(
+            _export,
+            second,
+            output,
+            class_name="Nonfall",
+            env="E02",
+            split="train",
+            person="P02",
+        )
+        s1 = f1.result()
+        s2 = f2.result()
+
+    all_ids = [p.stem for p in (*s1.output_paths, *s2.output_paths)]
+    assert sorted(all_ids) == [
+        "session_1__freq64",
+        "session_2__freq64",
+        "session_3__freq64",
+        "session_4__freq64",
+    ]
+    rows = _read_metadata(output)
+    assert sorted(row["id"] for row in rows) == sorted(all_ids)
+    assert sorted(json.loads((output / "splits" / "train_id.json").read_text())) == sorted(
+        all_ids
+    )
+
+    # Held lock file raises a clear TimeoutError instead of proceeding concurrently.
+    lock_file = output / ".export.lock"
+    lock_file.write_text('{"pid": 99999}', encoding="utf-8")
+    third = tmp_path / "rec_c.h5"
+    _write_recording(third, duration_s=5, start_wall_clock_time="ts-c")
+    with pytest.raises(TimeoutError, match=r"\.export\.lock.*held"):
+        _export(
+            third,
+            output,
+            class_name="Fall",
+            env="E01",
+            split="train",
+            lock_timeout_s=0.1,
+        )
+
+
+def test_atomic_writes_recover_interrupted_commit_and_detect_orphan_h5(
+    tmp_path, monkeypatch
+):
+    first = tmp_path / "first.h5"
+    second = tmp_path / "second.h5"
+    _write_recording(first, duration_s=5, start_wall_clock_time="rec-1")
+    _write_recording(second, duration_s=5, start_wall_clock_time="rec-2")
+    output = tmp_path / "atomic"
+
+    # Crash midway through atomic os.replace loop (after HDF5 replaced, before CSV replaced).
+    real_replace = os.replace
+    calls = {"count": 0}
+
+    def flaky_replace(src, dst):
+        calls["count"] += 1
+        if Path(dst).name == "sample_metadata.csv":
+            raise OSError("simulated power loss before CSV replace")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(export_module.os, "replace", flaky_replace)
+    with pytest.raises(OSError, match="simulated power loss"):
+        _export(first, output, class_name="Fall", env="E01", split="train")
+    monkeypatch.undo()
+
+    assert (output / ".export_journal.json").is_file()
+    assert not (output / "metadata" / "sample_metadata.csv").exists()
+
+    # Next export automatically recovers the journaled commit and proceeds cleanly.
+    summary = _export(second, output, class_name="Nonfall", env="E01", split="train")
+    assert not (output / ".export_journal.json").exists()
+    assert summary.output_paths[0].name == "session_2__freq64.h5"
+    rows = _read_metadata(output)
+    assert [row["id"] for row in rows] == ["session_1__freq64", "session_2__freq64"]
+    assert json.loads((output / "splits" / "train_id.json").read_text()) == [
+        "session_1__freq64",
+        "session_2__freq64",
+    ]
+
+    # Pre-existing unindexed orphan .h5 on disk without journal is detected explicitly.
+    orphan = output / "act_Fall" / "env_E01" / "device_ESP32" / "session_99__freq64.h5"
+    with h5py.File(orphan, "w") as f:
+        f.create_dataset("CSI_amps", data=np.zeros((64, 500, 1), dtype=np.float32))
+
+    third = tmp_path / "third.h5"
+    _write_recording(third, duration_s=5, start_wall_clock_time="rec-3")
+    with pytest.raises(ValueError, match="session_99__freq64"):
+        _export(third, output, class_name="Fall", env="E01", split="train")
+
+
+def test_person_split_enforcement_session_json_and_old_manifest_compat(tmp_path):
+    rec1 = tmp_path / "trial_a.h5"
+    rec2 = tmp_path / "trial_b.h5"
+    rec3 = tmp_path / "trial_c.h5"
+    _write_recording(rec1, duration_s=5, start_wall_clock_time="t1")
+    _write_recording(rec2, duration_s=5, start_wall_clock_time="t2")
+    _write_recording(rec3, duration_s=5, start_wall_clock_time="t3")
+    # Sidecar session.json supplies person code for rec1.
+    rec1.with_suffix(".session.json").write_text(
+        json.dumps({"person_code": "P01", "env": "E01"}),
+        encoding="utf-8",
+    )
+
+    output = tmp_path / "person-splits"
+    export_main(
+        [
+            str(rec1),
+            "--out",
+            str(output),
+            "--class",
+            "Fall",
+            "--env",
+            "E01",
+            "--split",
+            "train",
+        ]
+    )
+
+    manifest = json.loads((output / "act_Fall" / "env_E01" / "manifest.json").read_text())
+    assert manifest["session_1__freq64.h5"]["person"] == "P01"
+
+    # Same person cannot enter a different split.
+    with pytest.raises(ValueError, match="Person 'P01' already appears in split 'train'"):
+        _export(
+            rec2,
+            output,
+            class_name="Nonfall",
+            env="E01",
+            split="val",
+            person="P01",
+        )
+
+    # Same person CAN add more recordings to the same split.
+    s2 = _export(
+        rec2,
+        output,
+        class_name="Nonfall",
+        env="E01",
+        split="train",
+        person="P01",
+    )
+    assert s2.output_paths[0].name == "session_2__freq64.h5"
+
+    # Conflicting --person vs REC.session.json is rejected.
+    with pytest.raises(ValueError, match="Conflicting person codes"):
+        _export(
+            rec1,
+            output,
+            class_name="Fall",
+            env="E01",
+            split="train",
+            person="P99",
+        )
+
+    # Name-like person value with spaces is rejected.
+    with pytest.raises(ValueError, match="never a name"):
+        _export(
+            rec3,
+            output,
+            class_name="Fall",
+            env="E01",
+            split="val",
+            person="Jane Doe",
+        )
+
+    # Legacy manifest entry lacking "person" remains readable.
+    legacy_manifest_path = output / "act_Fall" / "env_E01" / "manifest.json"
+    legacy_data = json.loads(legacy_manifest_path.read_text())
+    legacy_data["session_1__freq64.h5"].pop("person", None)
+    legacy_manifest_path.write_text(json.dumps(legacy_data, indent=2), encoding="utf-8")
+
+    s3 = _export(
+        rec3,
+        output,
+        class_name="Fall",
+        env="E01",
+        split="val",
+        person="P02",
+    )
+    assert s3.output_paths[0].name == "session_3__freq64.h5"

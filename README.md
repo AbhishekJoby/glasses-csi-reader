@@ -14,6 +14,13 @@ Wi-Fi hardware capture -> CSI parser -> preprocessing/features -> fall-detection
 
 The preview expects an HDF5 file with a root-level `CSI_amps` dataset shaped `(channels, time)` or `(channels, time, antennas)`. It filters along time and plots one subcarrier before and after filtering. The `csiread` parser examples are separate: they read hardware-specific capture files into CSI arrays, and do not automatically convert those arrays into the preview pipeline's HDF5 format.
 
+## Alert Dispatch
+
+The `alerts` package is a research-prototype notifier for fall events, alert clearing,
+watchdog/offline state, webhook delivery, Telegram delivery, console output, sound,
+and local JSONL logging. It is not a certified medical or emergency device and must
+not be relied on for safety. See [docs/alerts.md](docs/alerts.md).
+
 ## Attribution And Forking
 
 This repository contains code and examples based on [citysu/csiread](https://github.com/citysu/csiread). Some parser functions and examples have been modified locally for this project's needs; those changes are not changes to the upstream `csiread` package. The upstream project is MIT-licensed; see its [license](https://github.com/citysu/csiread/blob/master/LICENSE.md). The origins of other bundled material are recorded in [material/README.md](material/README.md).
@@ -88,19 +95,27 @@ present, or from the `timestamps` dataset written by `esp32_stream.record`.
 positions in `--notes`. Specify the destination split for each export run:
 
 ```powershell
-python -m esp32_stream.export .\capture.h5 --out .\csi_bench --class Fall --env E01 --split train --notes "Sender by the sofa; receiver on the shelf"
+python -m esp32_stream.export .\capture.h5 --out .\csi_bench --class Fall --env E01 --split train --person P01 --notes "Sender by the sofa; receiver on the shelf"
 ```
 
-Only complete clips without gaps longer than 50 ms are exported. Adjust the output
-rate, clip length, gap limit, and first session ID with `--rate`, `--clip-frames`,
-`--max-gap-ms`, and `--start-id`. Without `--start-id`, IDs continue after the
-highest one already in the output root. IDs are unique across classes, and existing
-files are never replaced. Each environment folder gets an appended `manifest.json`.
-The exporter also appends `metadata/sample_metadata.csv` and creates or appends
-`splits/train_id.json`, `splits/val_id.json`, and `splits/test_id.json`. Keep the
-same recording in only one split. Warnings call out empty train/validation indexes,
-because the collaborator's loader may fall back to a random split if either is
-empty.
+Only complete clips without gaps longer than 100 ms are exported. Adjust the output
+rate, clip length, gap limit, first session ID, participant code, and lock wait with
+`--rate`, `--clip-frames`, `--max-gap-ms`, `--start-id`, `--person`, and `--lock-timeout`.
+Without `--start-id`, IDs continue after the highest one already in the output root.
+IDs are unique across classes, and existing files are never replaced. An exclusive
+`.export.lock` file serializes concurrent exports into the same output root, and files
+are staged and replaced atomically with `.export_journal.json` recovery and partial-run
+detection.
+
+Pass `--person CODE` (for example `P01`, never a real name) or place a sidecar
+`<recording>.session.json` next to the recording; the participant code is recorded in
+`manifest.json` and the exporter refuses to place the same recording or person into
+more than one split (older manifests without `"person"` remain readable). Each
+environment folder gets an appended `manifest.json`. The exporter also appends
+`metadata/sample_metadata.csv` and creates or appends `splits/train_id.json`,
+`splits/val_id.json`, and `splits/test_id.json`. Keep the same recording and person in
+only one split. Warnings call out empty train/validation indexes, because the
+collaborator's loader may fall back to a random split if either is empty.
 
 An optional `--events` JSON file labels clips by the intervals they fit wholly
 within. With events, omit `--class`; each event interval needs a class, and clips
@@ -185,3 +200,15 @@ The returned shape is packet/time by subcarrier by receive antenna by transmit a
 - `readdemo.py`: example parsers for the bundled hardware capture formats.
 - `examples/`: CSI parsing and analysis examples, including locally modified code.
 - `material/`: sample captures and supporting materials; see its README for provenance.
+
+## Contributing
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before making changes and [docs/architecture.md](docs/architecture.md) for how the modules and data pipeline fit together. Never commit recordings, dataset files, model checkpoints, or secrets to this public repository.
+
+Install the local git `pre-commit` and `pre-push` safety hooks (`tools/install_hooks.ps1` on Windows or `tools/install_hooks.sh` on POSIX shells), and run the guard and tests manually with:
+
+```powershell
+python tools/repo_guard.py --all
+python -m pytest
+```
+
