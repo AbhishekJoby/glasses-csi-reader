@@ -215,7 +215,7 @@ def test_live_detect_watchdog_fires_when_stream_stops(tmp_path, monkeypatch):
 
     offline_events = [e for e in webhook_events if e.get("source") == "SYSTEM OFFLINE"]
     assert len(offline_events) == 1
-    assert offline_events[0]["type"] == "heartbeat"
+    assert offline_events[0]["type"] == "system_offline"
 
 
 def test_live_detect_without_alerts_config_keeps_legacy_behavior(tmp_path, monkeypatch, capsys):
