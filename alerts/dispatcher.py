@@ -9,6 +9,8 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import queue
+import threading
 from pathlib import Path
 from typing import Callable, Mapping
 
@@ -25,6 +27,8 @@ class AlertDispatcher:
         *,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
+        queue_size: int = 256,
+        close_timeout: float = 2.0,
     ) -> None:
         self.config = config or {}
         channels = self.config.get("channels", {})
@@ -43,6 +47,17 @@ class AlertDispatcher:
         )
         self.clock = clock
         self.sleep = sleep
+        self.close_timeout = close_timeout
+        self.queue_size = max(1, int(queue_size))
+        self._queue: queue.Queue[dict[str, object] | None] = queue.Queue(
+            maxsize=self.queue_size
+        )
+        self._worker = threading.Thread(
+            target=self._worker_loop,
+            name="alert-dispatcher",
+            daemon=True,
+        )
+        self._worker.start()
         self.last_event_at = self.clock()
         self.last_fall_at: float | None = None
         self.offline = False
@@ -61,7 +76,13 @@ class AlertDispatcher:
         missing = required.difference(event)
         if missing:
             raise ValueError(f"event missing fields: {sorted(missing)}")
-        if event["type"] not in {"fall_alert", "alert_cleared", "heartbeat"}:
+        if event["type"] not in {
+            "fall_alert",
+            "alert_cleared",
+            "heartbeat",
+            "system_offline",
+            "system_back",
+        }:
             raise ValueError(f"unsupported event type: {event['type']!r}")
         return dict(event)
 
@@ -134,6 +155,37 @@ class AlertDispatcher:
             LOGGER.warning("Telegram delivery failed: %s", error)
 
     def _deliver(self, event: Mapping[str, object]) -> None:
+        payload = dict(event)
+        try:
+            self._queue.put_nowait(payload)
+            return
+        except queue.Full:
+            pass
+
+        if payload.get("type") == "fall_alert":
+            with self._queue.mutex:
+                queued = list(self._queue.queue)
+                for index, queued_event in enumerate(queued):
+                    if (
+                        queued_event is not None
+                        and queued_event.get("type") not in {
+                            "fall_alert",
+                            "system_offline",
+                            "system_back",
+                        }
+                    ):
+                        del self._queue.queue[index]
+                        self._queue.unfinished_tasks -= 1
+                        break
+            try:
+                self._queue.put_nowait(payload)
+                return
+            except queue.Full:
+                return
+
+        LOGGER.warning("alert queue full; dropping event type=%s", payload.get("type"))
+
+    def _deliver_sync(self, event: Mapping[str, object]) -> None:
         channels = (
             ("console", self._console),
             ("sound", self._sound),
@@ -150,6 +202,16 @@ class AlertDispatcher:
                 except Exception as error:
                     LOGGER.exception("%s channel failed: %s", name, error)
 
+    def _worker_loop(self) -> None:
+        while True:
+            item = self._queue.get()
+            try:
+                if item is None:
+                    return
+                self._deliver_sync(item)
+            finally:
+                self._queue.task_done()
+
     def check_watchdog(self) -> dict[str, object] | None:
         now = self.clock()
         if now - self.last_event_at <= self.watchdog_seconds:
@@ -158,7 +220,7 @@ class AlertDispatcher:
             self.offline = True
             offline = {
                 "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "type": "heartbeat",
+                "type": "system_offline",
                 "p_fall": None,
                 "streak": None,
                 "source": "SYSTEM OFFLINE",
@@ -170,9 +232,25 @@ class AlertDispatcher:
     def notify(self, event: Mapping[str, object]) -> dict[str, object]:
         event = self._validate_event(event)
         now = self.clock()
+        if event["type"] == "system_offline":
+            if not self.offline:
+                self.offline = True
+                self.last_event_at = now
+                self._deliver(event)
+            return event
+        if event["type"] == "system_back":
+            self.offline = False
+            self.last_event_at = now
+            self._deliver(event)
+            return event
         if self.offline:
-            recovered = dict(event)
-            recovered["source"] = "SYSTEM BACK"
+            recovered = {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "type": "system_back",
+                "p_fall": None,
+                "streak": None,
+                "source": "SYSTEM BACK",
+            }
             self._deliver(recovered)
             self.offline = False
 
@@ -188,5 +266,29 @@ class AlertDispatcher:
         self._deliver(event)
         return event
 
-    def close(self) -> None:
-        return None
+    def close(self, timeout: float | None = None) -> None:
+        timeout = (
+            getattr(self, "close_timeout", 2.0)
+            if timeout is None
+            else timeout
+        )
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            deadline = time.monotonic() + max(0.0, float(timeout))
+            while time.monotonic() < deadline:
+                try:
+                    with self._queue.mutex:
+                        for index, queued_event in enumerate(list(self._queue.queue)):
+                            if (
+                                queued_event is not None
+                                and queued_event.get("type") != "fall_alert"
+                            ):
+                                del self._queue.queue[index]
+                                self._queue.unfinished_tasks -= 1
+                                break
+                    self._queue.put_nowait(None)
+                    break
+                except queue.Full:
+                    time.sleep(0.01)
+        self._worker.join(timeout=max(0.0, float(timeout)))
